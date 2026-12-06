@@ -1,0 +1,799 @@
+"""The layered hook: one selector decides what enters the context, when, and in which form.
+
+Four layers, each with its own moment and form (the caps are defaults; `hook.layers` in the configuration changes them):
+
+- state: the project in work (purpose, constraints, open work, the newest status entries). Printed when the session
+  enters a project, after a compaction or a resume, and on the recall words. Body text, 6,000 characters.
+- required rules: the rules of a scene, verbatim, right before the tool call that hits the scene, once per context.
+- references: decisions, knowledge files, shelf papers, skills and other projects, one line each (kind, name, title,
+  path). Printed when a prompt or a tool input names one, and before a question. Five lines, 600 characters.
+- statements: what the user said and answered in this session, verbatim, given back after a compaction.
+
+An ordinary prompt gets nothing. A project that is only named is a one-line reference, never a body.
+"""
+
+import json
+import os
+import re
+import time
+
+from . import ledger, sources
+from .index import CHANGE, LIVE, RefIndex, lead
+from .text import normalize
+from .i18n import tx
+
+HANDED = 600                      # seconds a request handed back may take to come again and go through
+DEFAULTS = {"state_max": 6000, "state_entries": 2, "rule_max": 4000, "ref_lines": 5, "ref_max": 600,
+            "ledger_max": 4000, "ask_work": 0.4, "ask_other": 0.55, "ask_units": 6, "ask_lines": 3, "enter_named": 2,
+            "recall_lines": 8, "recall_min": 0.2, "recall_skill_min": 0.33, "keyword_hits": 1}
+WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+ASK_TOOLS = {"AskUserQuestion", "request_user_input"}
+FETCH_TOOLS = {"WebSearch", "WebFetch"}
+FETCH_CMD = re.compile(r"(?<![\w-])(curl|wget|paper-fetch|fetch_paper(?:\.py)?)(?![\w-])")
+SHOW_CMD = re.compile(r"(?<![\w-])(cat|head|tail|sed|less|bat|nl)(?![\w-])")
+RUNS_IN = r"(?:(?<![\w-])(?:cd|pushd)|(?<!\S)-C)\s+[\"']?%s(?![A-Za-z0-9_.-])"    # a command that changes into a directory
+PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$", re.M)   # a file an apply_patch writes
+CMD_WORD = re.compile(r"[^\s'\"`|;&<>()=,]+")
+FAIL_WHAT = 60                    # characters of what was tried, in a failure line
+RECORD_CMD = re.compile(r"(?<![\w-])record\s+(?:decide|reject)\s+([\w.\-]+)")
+ID_REF = re.compile(r"(?<![A-Za-z0-9_/.\-])([DS])(\d{1,4})(?![A-Za-z0-9_])")    # D12 and petase-path:D12
+RECOMMENDED = re.compile(r"[（(]\s*(?:recommended|推奨)\s*[）)]", re.I)
+CLAUDE_OWN = ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md")   # where these exist, Claude Code reads them, not AGENTS.md
+
+
+def cfg(hk, k):
+    return (hk.opts.get("layers") or {}).get(k, DEFAULTS[k])
+
+
+def index(hk):
+    ix = getattr(hk, "_ix", None)
+    if ix is None:
+        ix = hk._ix = RefIndex(hk.m)
+    return ix
+
+
+def file_date(path):
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+# --- state ---------------------------------------------------------------------------------------------
+
+def client_loads(hk, t):
+    """True when Claude Code itself loads track t at the start of the session and again after a compaction, so the
+    hook does not print the same file a second time. Claude Code (v2.1.277 or later) reads every AGENTS.md in the
+    directory the session started in and the directories above it, unless a CLAUDE.md, .claude/CLAUDE.md or
+    CLAUDE.local.md exists there or above; then it reads the AGENTS.md only through an @AGENTS.md import
+    (https://code.claude.com/docs/en/memory#agents-md). A track in a subdirectory is loaded only when the agent reads
+    a file there, which is after the hook, so its state is printed as before."""
+    start, path = os.environ.get("CLAUDE_PROJECT_DIR") or "", t.split("#")[0]
+    if (hk.tool != "claude" or hk.opts.get("native_track", "auto") != "auto" or os.path.basename(path) != "AGENTS.md"
+            or not os.path.isabs(start)):
+        return False
+    start, root = os.path.realpath(start), os.path.realpath(os.path.dirname(path))
+    if start != root and not start.startswith(os.path.join(root, "")):
+        return False
+    # the user's own ~/.claude/CLAUDE.md loads beside AGENTS.md and does not count
+    user = os.path.realpath(os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "CLAUDE.md"))
+    own, d = [], start
+    while True:
+        own += [f for f in (os.path.join(d, n) for n in CLAUDE_OWN) if os.path.isfile(f) and os.path.realpath(f) != user]
+        if os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    return not own or any(os.path.dirname(f) in (root, os.path.join(root, ".claude")) and "@AGENTS.md" in _text(f) for f in own)
+
+
+def _text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def state_extras(hk, p):
+    """Project rules and decision lookup that live outside its track."""
+    from . import hook as H
+    if not p:
+        return "", ""
+    rules, look = "", ""
+    f = next((hk.domain_files[x] for x in sorted(p["domains"]) if x in hk.domain_files), "")
+    if f:
+        moved = [line for line, src in hk.constraints(p, f) if src == f]
+        if moved:
+            rules = "## %s · %s\n%s" % (hk.lex.moved_rules_heading, f, "\n".join(moved))
+    if not hk.m._excluded(os.path.join(p["records"], "DECISIONS.md")):
+        look = H.lookup(p["records"], p["name"], hk.lex)
+    return rules, look
+
+
+def hook_state(hk, t, budget):
+    """What a hook prints for the project of track t: its state, or a short notice with the lines that are not in the
+    track (the decision lookup and the domain's rules) when the client loads the track itself."""
+    try:
+        if client_loads(hk, t):
+            p = hk.by_track(t)
+            rules, look = state_extras(hk, p)
+            short = "\n".join(x for x in (hk.lex.layer_native_track % (p["name"] if p else "-", t.split("#")[0]), look, rules) if x)
+            if len(short) <= budget:
+                return short
+    except Exception:                                      # the shortcut must never suppress the state on error
+        pass
+    return state_text(hk, t, budget)
+
+
+def state_text(hk, t, budget, *, conflict=True):
+    """The state of the project of track t within budget characters: the title lines, purpose, constraints (with the
+    lines a domain's rules file holds for the project), open work and the newest status entries; then the one line
+    that says how to look its decisions up. '' when it does not fit."""
+    from . import hook as H
+    lex, p = hk.lex, hk.by_track(t)
+    path = t.split("#")[0]
+    try:
+        body = H.track_body(t, lex)
+    except OSError:
+        return ""
+    n, out = cfg(hk, "state_entries"), []
+    for part, keep in H.parts(body, lex):
+        lines = part.split("\n")
+        head = lines[0] if lines[0].startswith("## ") else ""
+        if head and lex.track_state in head and not keep:
+            entries = []
+            for line in lines[1:]:
+                if not line.strip():
+                    continue
+                if line.strip() == lex.archive_note:        # how to read the items, not an item
+                    head += "\n" + line
+                    continue
+                if entries and (line[:1].isspace() or not re.match(r"\d+\.\s|[-*]\s", line)):
+                    entries[-1] += "\n" + line
+                else:
+                    entries.append(line)
+            entries.sort(key=lambda e: (re.match(r"^(?:[-*] )?(\d{4}-\d{2}-\d{2})\b", e) or [None, ""])[1], reverse=True)
+            if not entries:
+                continue
+            part = "\n".join([head] + entries[:n] + ([lex.layer_state_entries % n] if len(entries) > n else []) + [""])
+        elif head and not (keep or lex.track_todo in head or lex.track_purpose_prefix in head):
+            continue                                        # the other sections stay in the file
+        out.append(part)
+    rules, look = state_extras(hk, p)
+    if rules:
+        out.append(rules)
+    head = lex.layer_state_head % (p["name"] if p else path, path)
+    date = file_date(path)
+    if date:
+        head += " · " + lex.layer_state_date % date
+    if conflict:
+        head += "\n" + lex.record_conflict
+    room = budget - len(head) - 1 - (len(look) + 1 if look else 0)
+    if room < 300:
+        return ""
+    text, _ = H.cut("\n".join(out), path, room, lex, list_omitted=True)
+    if not text.strip():
+        return ""
+    if p:
+        hk.shown_ids.update(r["id"] for r in sources.track(p["name"], path, lex, lines=text.splitlines())
+                            if r["kind"] == "constraint")
+    return "\n".join([head, text] + ([look] if look else []))
+
+
+def moves_to(hk, p, text):
+    """True when the text says the work moves to project p ("next, X", "back to X", "X の作業に戻る")."""
+    alt = "|".join(sorted({re.escape(n) for n in [p["name"], *p["aliases"]] if n}, key=len, reverse=True))
+    try:
+        return bool(re.search(hk.lex.layer_move % {"name": "(?:%s)" % alt}, text, re.I))
+    except re.error:
+        return False
+
+
+# --- references ----------------------------------------------------------------------------------------
+
+def decision_title(lex, text):
+    m = re.match(lex.decision_title_pattern, CHANGE.sub("", text or ""))
+    return m.group(1) if m else lead(text or "")
+
+
+def record_ref(hk, r):
+    """The one line of an index record."""
+    from . import hook as H
+    lex = hk.lex
+    kind = getattr(lex, "layer_kind_" + r["kind"], r["kind"])
+    label = r["id"]
+    if r["kind"] in ("decision", "rejection", "constraint"):
+        title = decision_title(lex, r["text"])
+        if r["date"] and r["date"] not in title:
+            title = (r["date"] + " " + title).strip()
+    elif r["kind"] == "rule":
+        label, title = r["title"] or os.path.basename(r["path"]), lead(r["text"], 40)
+    else:
+        title = lead(r["title"] or r["text"], 60)
+    if r["status"] not in LIVE:
+        label = lex.layer_inactive % label
+    label += lex.choice_tag(r.get("by"))
+    return lex.layer_ref % (kind, label, title, "%s:%d" % (H.show_path(r["path"]), r["line"]))
+
+
+def name_refs(hk, text, kinds=None, numbers_only=False):
+    """[(key, line, path for the modification date)] for names in the text (skills, knowledge files, papers, shelves). With
+    numbers_only, a paper counts only by its DOI or arXiv number (a shell command has too many stray words and paths)."""
+    from . import hook as H
+    lex, out = hk.lex, []
+    for _, n in index(hk).names_in(text):
+        kind = "paper" if n["kind"] in ("doi", "arxiv") else n["kind"]
+        if (kinds and kind not in kinds) or (numbers_only and n["kind"] not in ("doi", "arxiv")):
+            continue
+        out.append((n["id"], lex.layer_ref % (getattr(lex, "layer_kind_" + kind, kind), n["label"], n["note"] or "-",
+                                              H.show_path(n["path"])), n["path"]))
+    return out
+
+
+def keyword_refs(hk, text, work=()):
+    """[(key, line, path)] for the records whose keywords the text has (the keywords table of the configuration): a
+    project's own records only while the project is in work, the record with the most keywords first, then the newest.
+    `keyword_hits` is how many of a record's keywords the text must have: a number, or one for each kind of record."""
+    from . import hook as H
+    if not text or not hk.m.config.get("keywords"):
+        return []
+    lex, ix, out = hk.lex, index(hk), []
+    names = {p["name"] for p in map(hk.by_track, work) if p}
+    need = cfg(hk, "keyword_hits")
+    for rid, words in ix.keywords_in(text).items():
+        r = ix.get(rid)
+        if not r or r["status"] not in LIVE or (r["kind"] in ("decision", "rejection", "constraint") and r["project"] not in names):
+            continue
+        if not ix.applies(r, names):                        # a domain's rule outside that domain
+            continue
+        if len(words) < int((need.get(r["kind"], need.get("*", 1)) if isinstance(need, dict) else need) or 1):
+            continue
+        if r["kind"] == "skill":
+            line = lex.layer_ref % (lex.layer_kind_skill, rid.rsplit(":", 1)[-1], " ".join(r["text"].split())[:50] or "-",
+                                    H.show_path(r["path"]))
+        else:
+            line = record_ref(hk, r)
+        out.append((len(words), r["date"] or "", (rid, line, r["path"])))
+    out.sort(key=lambda x: x[1], reverse=True)
+    return [x[2] for x in sorted(out, key=lambda x: -x[0])]
+
+
+def hand_back(hk, h, st):
+    """Before a request goes to a subagent: when its words hit a scene whose rules this context has not had and the
+    request does not carry, the call is handed back once with the rules, for the agent to write what applies into the
+    request. (A hook cannot add them itself: a call whose input a hook rewrote is not reviewed in auto mode.)"""
+    from . import hook as H
+    lex, text = hk.lex, hk.request_text(h)
+    req = hk.request(h)
+    if not req:
+        return ""
+    t = h["tool_input"]
+    cmd = "Agent %s %s" % (t.get("subagent_type") or "", t.get("description") or "")
+    sub = st.setdefault("agents", {}).setdefault(str(h["agent_id"]), {}) if h.get("agent_id") else st
+    if time.time() - float(sub.pop("handed", 0) or 0) < HANDED:
+        hk.dirty = True                                     # the call made again goes through: what else its words hit
+        return ""                                           # comes as context with it, not as a second refusal
+    shown, stamp, carried = sub.setdefault("scenes", {}), H.now(), hk.seen(text)
+    names = hk.in_play(h.get("cwd") or "", text, set(st.get("shown") or {}))
+    new = [s for s in hk.uniq(req) if (shown.get(s["name"]) or {}).get("sig") != H.fsig(s["file"])
+           and not (s["_cmd"] and s["_cmd"].search(cmd)) and H.applies(s, names, hk.domains(), lex)]
+    for s in new:
+        if s["name"] in carried:                            # the agent wrote them into the request itself
+            shown[s["name"]] = {"sig": H.fsig(s["file"]), "when": stamp}
+            hk.dirty = True
+    room = min(H.TOOL_MAX[hk.tool], cfg(hk, "rule_max")) - len(lex.layer_request) - 2
+    texts, given, missed = hk.pack([(s, "request") for s in new if s["name"] not in carried], room)
+    if not texts:
+        return ""
+    for s, why, v, ids in given + missed:
+        shown[s["name"]] = {"sig": H.fsig(s["file"]), "when": stamp}
+    hk.entries += [(s["name"], ids, len(v), "context", why) for s, why, v, ids in given]
+    hk.entries += [(s["name"], ids, 0, "line", why) for s, why, v, ids in missed]
+    sub["handed"] = time.time()
+    hk.dirty = True
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                              "permissionDecisionReason": "\n\n".join([lex.layer_request] + texts)}},
+                      ensure_ascii=False)
+
+
+def project_ref(hk, t):
+    """The one line of a project that is named but not in work: its purpose in a phrase and its track."""
+    from . import hook as H
+    lex, p = hk.lex, hk.by_track(t)
+    what, path = p["what"], t.split("#")[0]
+    if not what:
+        try:
+            body = H.section(H.track_body(t, lex), re.escape(lex.track_purpose_prefix)).splitlines()[1:]
+            what = lead(next((l for l in body if l.strip()), ""), 60)
+        except OSError:
+            what = ""
+    line = lex.layer_ref % (lex.layer_kind_project, p["name"], " ".join(what.split())[:60] or "-",
+                            "%s %s" % (lex.layer_project_note, path))
+    return "project:" + p["name"], line, path
+
+
+def id_refs(hk, text, work):
+    """[(key, line, '')] for D and S numbers in the text (record dates are already in the lines). Look in the
+    project named just before the number, then in the projects in work."""
+    out, names = [], [hk.by_track(t)["name"] for t in work if hk.by_track(t)]
+    for m in ID_REF.finditer(text):
+        before = text[max(0, m.start() - 40):m.start()]
+        near = [p["name"] for p in hk.table if p["rx"].search(before)]
+        for name in near[-1:] + names:
+            r = index(hk).get("%s:%s%s" % (name, m.group(1), m.group(2)))
+            if r:
+                out.append((r["id"], record_ref(hk, r), ""))
+                break
+    return out
+
+
+def pack_refs(hk, shown, items, head, lines_max, room):
+    """The reference block of the items not yet in this context, within the caps; '' when there is none."""
+    from . import hook as H
+    out, used, stamp = [], len(head) + 1, H.now()
+    for k, line, path in items:
+        if k in shown or any(k == x for x, _, _ in out):
+            continue
+        if len(out) >= lines_max or used + len(line) + 1 > room:
+            break
+        out.append((k, line, path))
+        used += len(line) + 1
+    if not out:
+        return ""
+    shown.update((k, stamp) for k, _, _ in out)
+    hk.shown_ids.update(k for k, _, _ in out)
+    hk.dirty = True
+    lines = [head]
+    for _, line, path in out:
+        if path and room - used >= len(" · YYYY-MM-DD"):
+            date = file_date(path)
+            if date and date not in line:
+                suffix = " · " + date
+                line += suffix
+                used += len(suffix)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+# --- the events ------------------------------------------------------------------------------------------
+
+def on_event(hk, ev, h, st):
+    """SessionStart and UserPromptSubmit."""
+    from . import hook as H
+    lex, tool, stamp = hk.lex, hk.tool, H.now()
+    src = str(h.get("source") or "")
+    cwd = os.path.join(str(h.get("cwd") or "/nonexistent"), "")
+    here, worker = hk.here(cwd), H.is_worker()
+    work, shown, ss = st.setdefault("work", {}), st.setdefault("shown", {}), st.setdefault("scenes", {})
+    refs = st.setdefault("refs", {})
+    recap = bool(ev == "SessionStart" or src)
+    budget = H.TOTAL[tool] - 200 - (len(hk.lead) + 2 if hk.lead else 0)
+    states, tail, task, named = [], [], "", []
+    hk.dirty = True
+    if recap:
+        for k in ("asked", "index", "rows", "skills"):
+            st.pop(k, None)
+        refs.clear()
+        again = list(ss) if src in ("compact", "resume") else []
+        ss.clear()                                          # the rules come again with the next tool call that hits,
+        st["due"] = again                                   # and those of the context before, with the next tool call
+        st.setdefault("when", {}).clear()
+        st.setdefault("rp", {}).clear()
+        if src in ("startup", "clear") or not src:          # a fresh context
+            shown.clear()
+            work.clear()
+            for k in ("since", "agents", "rec0", "wrote"):
+                st.pop(k, None)
+            if hk.opts.get("startup_track") and here and not worker:
+                work[here[0]] = stamp
+                states = list(here)
+        else:                                               # compact, resume
+            if not work:                                    # a session older than this hook: what its tool calls touched
+                act = H.touched(h.get("transcript_path") or "", hk.table)
+                work.update((t, act[t] or stamp) for t in act)
+            for t in here:
+                work.setdefault(t, stamp)
+            shown.clear()
+            states = sorted((t for t in work if hk.by_track(t)), key=lambda t: work[t], reverse=True)
+            if not worker:
+                tail += statements(hk, h, st)
+            st["since"] = stamp
+    else:
+        prompt = str(h.get("prompt") or "")
+        prompt = "" if H.NOTE.match(prompt) else prompt
+        t0 = time.time()
+        first = st.setdefault("start", t0) == t0
+        for k in hk.seen(prompt) if prompt else ():         # a worker's request already carries these rules
+            s = next(x for x in hk.scenes if x["name"] == k)
+            ss[k] = {"sig": H.fsig(s["file"]), "when": stamp}
+        task = prompt.split(H.CTX_END, 1)[1] if worker and H.CTX_END in prompt else prompt
+        if task and not worker:                             # a prompt in a scene's words: its rules are due with the next tool call
+            due = st.setdefault("due", [])
+            due += [s["name"] for s in hk.uniq([x for x in hk.scenes if x["_words"] and x["_words"].search(task)])
+                    if s["name"] not in due]
+        named = hk.named(task) if task else []
+        if first and here and not worker:                   # the tools load the cwd project's AGENTS.md themselves
+            for t in here:
+                work.setdefault(t, stamp)
+                if t not in named:
+                    shown.setdefault(t, H.fsig(t))
+        if task and not worker:
+            entering = [t for t in named[:cfg(hk, "enter_named")] if hk.by_track(t)] if not work else []
+            entering += [t for t in named if t not in work and t not in entering and hk.by_track(t)
+                         and moves_to(hk, hk.by_track(t), task)]
+            for t in named:
+                if t in work or t in entering:
+                    work[t] = stamp
+            states = [t for t in entering if not shown.get(t)]
+            if hk.recall.search(task):
+                states = sorted((t for t in work if hk.by_track(t)), key=lambda t: work[t], reverse=True)
+            if hk.opts.get("ledger") is not False and not prompt.startswith("/") and hk.trace is None:   # not in a dry run
+                ledger.add(ledger.path_of(hk.state_path(h)), "user", prompt, stamp)
+    lead_ = [hk.lead] if hk.lead else []
+    room = budget - sum(len(b) + 2 for b in tail)
+    blocks, left, state_room = [], [], min(cfg(hk, "state_max"), room)
+    for t in states:
+        text = hook_state(hk, t, state_room) if state_room >= 600 else ""
+        if text:
+            blocks.append(text)
+            state_room -= len(text) + 2
+            room -= len(text) + 2
+            shown[t] = H.fsig(t)
+            st.setdefault("when", {})[t] = stamp
+        else:
+            left.append(t.split("#")[0])
+    if left:
+        blocks.append(lex.layer_state_left % lex.hook_path_separator.join(left))
+        room -= len(blocks[-1]) + 2
+    blocks += tail
+    plans = hk.plans(set(work) | set(here), min(H.PLAN_MAX, max(0, room)))
+    blocks += plans
+    room -= sum(len(b) + 2 for b in plans)
+    note = hk.notice(src, here)
+    if note:
+        blocks.append(note)
+        room -= len(note) + 2
+    if task:
+        items = [project_ref(hk, t) for t in named if t not in work and hk.by_track(t)]
+        items += id_refs(hk, task, work) + name_refs(hk, task) + keyword_refs(hk, task, work)
+        block = pack_refs(hk, refs, items, lex.layer_refs_head, cfg(hk, "ref_lines"), min(cfg(hk, "ref_max"), max(0, room)))
+        if block:
+            blocks.append(block)
+    while blocks and len("\n\n".join(lead_ + blocks)) > H.TOTAL[tool]:
+        blocks.pop()
+    if hk.trace is not None:
+        hk.trace["Matched projects"].update(hk.by_track(t)["name"] for t in list(work) + named if hk.by_track(t))
+    return "\n\n".join(lead_ + blocks)
+
+
+def statements(hk, h, st):
+    """After a compaction: the user's statements of this session, and the decisions recorded during it."""
+    lex, out = hk.lex, []
+    chosen = []
+    if hk.opts.get("ledger") is not False:
+        path = ledger.path_of(hk.state_path(h))
+        chosen, left = ledger.pick(ledger.rows(path), st.get("since", ""), cfg(hk, "ledger_max") - len(lex.layer_ledger_head) - 80,
+                                   lambda r: len(r["text"]) + 16 + (len(lex.layer_ledger_answer) + len(r.get("q", "")) if r.get("kind") == "answer" else 0))
+    if chosen:
+        lines = [lex.layer_ledger_head]
+        for r in chosen:
+            text = r["text"] if r.get("kind") != "answer" else lex.layer_ledger_answer % (r.get("q", ""), r["text"])
+            lines.append("[%s] %s" % (ledger.local(r.get("t", "")), text))
+        if left:
+            lines.append(lex.layer_ledger_more % (left, path))
+        out.append("\n".join(lines))
+    ids = []
+    for name, n0 in sorted((st.get("rec0") or {}).items()):
+        top = index(hk).max_decision(name)
+        ids += ["%s:D%d" % (name, i) for i in range(n0 + 1, top + 1)][-12:]
+    if ids:
+        out.append(lex.layer_recorded % lex.hook_list_sep.join(ids))
+    return out
+
+
+def goes_on(hk, work, t, stamp):
+    """A later write into a project in work, or a shell call that runs in it (its working directory, or a `cd` or `-C`
+    into it), moves the project's time on, so that after a compaction the project the session is working in comes
+    before one it only touched earlier. A command that only names a path does not count: one `wc` over the tracks of
+    seven projects would move all seven. The newest project is moved on once a minute (the state is not written at
+    every call); any other is moved at once, so the order is exact."""
+    cur = str(work.get(t) or "")
+    if cur[:16] < stamp[:16] or (cur < stamp and any(str(w or "") > cur for w in work.values())):
+        work[t] = stamp
+        hk.dirty = True
+
+
+def on_tool(hk, h, st):
+    """PreToolUse: a question is checked against the records; any other tool call gets the rules of its scene, the
+    state of a project the session starts to write in, and the shelf's and the knowledge files' names before a fetch.
+    A write into a project in work, or a shell call that runs in it, also moves that project's time on (`goes_on`)."""
+    from . import hook as H
+    lex = hk.lex
+    t = h.get("tool_input") if isinstance(h.get("tool_input"), dict) else {}
+    name, cmd = str(h.get("tool_name") or ""), t.get("command")
+    cmd = " ".join(map(str, cmd)) if isinstance(cmd, list) else cmd if isinstance(cmd, str) else ""
+    main = not h.get("agent_id") and not H.is_worker()
+    if name in ASK_TOOLS:
+        return ask(hk, h, st, t) if main else ""
+    if name == "Agent":
+        back = hand_back(hk, h, st)
+        if back:
+            return back
+    texts = hk.scene_texts(h, st, min(H.TOOL_MAX[hk.tool], cfg(hk, "rule_max")))
+    if name not in FETCH_TOOLS and name != "Agent":     # past failures of the files this call writes or runs
+        room = H.TOTAL[hk.tool] - 200 - sum(len(x) + 2 for x in texts)
+        block = fail_block(hk, h, st, name, t, cmd, min(cfg(hk, "ref_max"), max(0, room)))
+        if block:
+            texts.append(block)
+    paths = [t[k] for k in ("file_path", "notebook_path", "path") if isinstance(t.get(k), str)]
+    if main:
+        work, shown, stamp = st.setdefault("work", {}), st.setdefault("shown", {}), H.now()
+        for p in hk.table:                                  # the agent reads a track itself
+            tp = p["track"].split("#")[0]
+            if ((name == "Read" and tp in paths) or (cmd and tp in cmd and SHOW_CMD.search(cmd))) and not shown.get(p["track"]):
+                shown[p["track"]] = H.fsig(p["track"])
+                hk.dirty = True
+        if name in WRITE_TOOLS:                             # the session starts to write in a project
+            for fp in paths:
+                pn = hk.m.project_of_path(fp)
+                p = next((x for x in hk.table if x["name"] == pn), None)
+                if not p:
+                    continue
+                if pn not in st.setdefault("wrote", {}):
+                    st["wrote"][pn] = stamp
+                    hk.dirty = True
+                if p["track"] in work:
+                    goes_on(hk, work, p["track"], stamp)
+                else:
+                    work[p["track"]] = stamp
+                    hk.dirty = True
+                    if not shown.get(p["track"]) and os.path.realpath(fp) != os.path.realpath(p["track"].split("#")[0]):
+                        room = H.TOTAL[hk.tool] - 200 - sum(len(x) + 2 for x in texts)   # with the rules, within the total
+                        s = hook_state(hk, p["track"], min(cfg(hk, "state_max"), room)) if room >= 600 else ""
+                        if s:
+                            texts.append(s)
+                            shown[p["track"]] = H.fsig(p["track"])
+                        else:
+                            texts.append(lex.layer_state_left % p["track"].split("#")[0])
+        if cmd and work:                                    # a shell call that runs in a project in work
+            at = {x for d in (h.get("cwd"), t.get("workdir"), t.get("cwd")) if d and isinstance(d, str) for x in hk.here(d)}
+            for tr in list(work):
+                p = hk.by_track(tr)
+                if p and (tr in at or any(re.search(RUNS_IN % re.escape(r), cmd)
+                                          for r in {p["root"], os.path.realpath(p["root"])})):
+                    goes_on(hk, work, tr, stamp)
+        m = RECORD_CMD.search(cmd) if cmd else None
+        if m:                                               # the decisions this session records are not referred back to it
+            pn = next((p["name"] for p in hk.table if p["rx"].fullmatch(m.group(1))), None)
+            if pn and pn not in st.setdefault("rec0", {}):
+                st["rec0"][pn] = index(hk).max_decision(pn)
+                hk.dirty = True
+    text = ""
+    if name in FETCH_TOOLS:
+        text = " ".join(str(t.get(k) or "") for k in ("query", "url", "prompt"))
+    elif cmd and FETCH_CMD.search(cmd):
+        text = cmd
+    if text:
+        sub = st.setdefault("agents", {}).setdefault(str(h["agent_id"]), {}) if h.get("agent_id") else st
+        found = name_refs(hk, text, ("paper", "knowledge")) if name in FETCH_TOOLS else name_refs(hk, text, ("paper",), True)
+        items = [("fetch:" + k, line, path) for k, line, path in found]  # said again at the fetch itself
+        room = H.TOTAL[hk.tool] - 200 - sum(len(x) + 2 for x in texts)
+        block = pack_refs(hk, sub.setdefault("refs", {}), items, lex.layer_fetch, cfg(hk, "ref_lines"),
+                          min(cfg(hk, "ref_max"), max(0, room)))
+        if block:
+            texts.append(block)
+    said = hk.request_text(h) or (t.get("description") if isinstance(t.get("description"), str) else "")
+    if said:                                                # what the agent says the call is for, or asks a subagent
+        sub = st.setdefault("agents", {}).setdefault(str(h["agent_id"]), {}) if h.get("agent_id") else st
+        room = H.TOTAL[hk.tool] - 200 - sum(len(x) + 2 for x in texts)
+        block = pack_refs(hk, sub.setdefault("refs", {}), keyword_refs(hk, said, st.get("work") or {}), lex.layer_refs_head,
+                          cfg(hk, "ref_lines"), min(cfg(hk, "ref_max"), max(0, room)))
+        if block:
+            texts.append(block)
+    if not texts:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n\n".join(texts)}},
+                      ensure_ascii=False)
+
+
+def call_paths(name, t, cmd, cwd):
+    """The absolute paths of the files a tool call writes, or that a shell command or a patch names (relative ones
+    from the call's working directory)."""
+    names = [t[k] for k in ("file_path", "notebook_path") if isinstance(t.get(k), str)] if name in WRITE_TOOLS else []
+    patch = " ".join(x for x in t.values() if isinstance(x, str) and "*** " in x)
+    names += PATCH_FILE.findall(patch)
+    if cmd:
+        names += [w for w in CMD_WORD.findall(cmd)[:200] if not w.startswith("-") and ("/" in w or re.search(r"\.\w{1,8}$", w))]
+    out = []
+    for p in names[:40]:
+        p = os.path.expanduser(p.strip())
+        if not os.path.isabs(p):
+            if not cwd:
+                continue
+            p = os.path.join(cwd, p)
+        p = os.path.normpath(p)
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def fail_block(hk, h, st, name, t, cmd, room):
+    """One line per file of this call with failed or partial attempts or incidents on record, once per context."""
+    from . import hook as H
+    lex = hk.lex
+    cwd = h.get("cwd") or (t.get("workdir") if isinstance(t.get("workdir"), str) else "")
+    paths = call_paths(name, t, cmd, cwd)
+    if not paths:
+        return ""
+    sub = st.setdefault("agents", {}).setdefault(str(h["agent_id"]), {}) if h.get("agent_id") else st
+    seen, ix = sub.setdefault("fails", {}), index(hk)
+    lines, used = [lex.fail_head], len(lex.fail_head)
+    for p in paths:
+        if p in seen or len(lines) > cfg(hk, "ref_lines"):
+            continue
+        rows = [r for r in ix.failures(p) if r[1] == "incident" or r[2] in ("failed", "partial")]
+        if not rows:
+            continue
+        counts = lex.fail_join.join(lex.fail_counts[k] % n for k, n in (
+            ("failed", sum(r[2] == "failed" for r in rows)), ("partial", sum(r[2] == "partial" for r in rows)),
+            ("incident", sum(r[1] == "incident" for r in rows))) if n)
+        _, _, _, date, what, rid, _, _ = rows[0]
+        what = what if len(what) <= FAIL_WHAT else what[:FAIL_WHAT] + "…"
+        line = lex.fail_line % (H.show_path(p), counts, date, what, rid)
+        if used + len(line) + 1 > room:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        seen[p] = H.now()
+        hk.shown_ids.add(rid)
+        hk.dirty = True
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def shared_picks(hk, task, text, names=()):
+    """The skills that fit the task and the shared rules, knowledge and know-how that match the work, of the ones whose
+    scope reaches the projects ``names`` (a domain's rules only in that domain's projects; another project's own
+    entries are not shared).  Relevance decides, not a count: a skill stays when its rank (by name and stated purpose)
+    reaches `recall_skill_min` of the best skill's, a rule, knowledge or know-how entry when it has two of the work's
+    search units and covers `recall_min` of them."""
+    from .text import rank_skills
+    ix, names = index(hk), list(names)
+
+    def shared(r):
+        return (not r.get("project") or r["project"] in names) and ix.applies(r, names)
+    ranked = rank_skills(task, [r for r in ix.of_kind("skill") if shared(r)])
+    floor = cfg(hk, "recall_skill_min") * ranked[0][0] if ranked else 0
+    picks = [r for value, r, _ in ranked if value >= floor]
+    return picks + [r for _, us, r in ix.search(text, kinds=("rule", "knowledge", "knowhow"), limit=None,
+                                                floor=cfg(hk, "recall_min"), applies_to=names)
+                    if len(us) >= 2 and shared(r)]
+
+
+def recall_data(hk, project, task="", command="", path=""):
+    """What `memo-cross recall` finds, as data: {"project", "conflict", "state", "scenes", "references"}. The text and the
+    JSON of `recall` are both made from it, so they always hold the same records."""
+    from . import hook as H
+    lex, ix = hk.lex, index(hk)
+    p = next((x for x in hk.table if project and (x["name"] == project or x["rx"].fullmatch(project))), None)
+    if p is None and path:
+        p = next((x for x in hk.table if x["name"] == hk.m.project_of_path(path)), None)
+    if p is None and project:
+        raise H.MemoryError_(tx("unknown project %s") % project)
+    out = {"project": p["name"] if p else None, "conflict": lex.record_conflict,
+           "state": (state_text(hk, p["track"], H.TRACK_MAX, conflict=False) or "") if p else "", "scenes": [],
+           "references": []}
+    if command or path:
+        h = {"tool_name": "Bash" if command else "Read", "cwd": p["root"] if p else "",
+             "tool_input": {"command": command} if command else {"file_path": path}}
+        out["scenes"] = hk.scene_texts(h, {}, H.TOOL_MAX[hk.tool])
+    text = " ".join(x for x in (task, command) if x)
+    if text:
+        names = [p["name"]] if p else []
+        kinds = ("decision", "rejection", "constraint", "knowhow", "incident")
+        named = id_refs(hk, text, [p["track"]] if p else []) + name_refs(hk, text)
+        items = [(k, line) for k, line, _ in named]
+        hits = ix.search(text, projects=names, kinds=kinds, limit=cfg(hk, "recall_lines")) if names else []
+        hits = [x for x in hits if x[0] >= cfg(hk, "recall_min")]
+        items += [(r["id"], record_ref(hk, r)) for _, _, r in hits]
+        items += [(r["id"], record_ref(hk, r)) for r in shared_picks(hk, task, text, names)]
+        hits = [x for x in ix.search(text, projects=names, kinds=kinds + ("rule", "knowledge", "paper", "skill"),
+                                     others=True, limit=4, applies_to=names) if x[0] >= cfg(hk, "ask_work")]
+        items += [(r["id"], record_ref(hk, r)) for _, _, r in hits]
+        seen = set()
+        for k, line in items:
+            if k in seen:
+                continue
+            seen.add(k)
+            ref, r = {"id": k, "line": line}, ix.get(k)
+            if r:
+                ref.update({f: r[f] for f in ("kind", "project", "scope", "status", "date", "title", "text")},
+                           source="%s:%d" % (r["path"], r["line"]))
+            out["references"].append(ref)
+    return out
+
+
+def recall(hk, project, task="", command="", path=""):
+    """What `memo-cross recall` prints: the project's state, the rules of the scenes the command or path hits, and the
+    references the task names or that cover it (the project's first, then the other projects' and the shared rules)."""
+    d = recall_data(hk, project, task, command, path)
+    blocks = [d["conflict"]] + [x for x in [d["state"]] if x] + d["scenes"]
+    if d["references"]:
+        blocks.append(hk.lex.layer_refs_head + "\n" + "\n".join(r["line"] for r in d["references"]))
+    return "\n\n".join(blocks)
+
+
+def question_text(t):
+    """(the questions, the questions with their options) of a question tool's input."""
+    qs = [q for q in (t.get("questions") if isinstance(t.get("questions"), list) else []) if isinstance(q, dict)]
+    asked = " ".join(str(q.get("question") or "") for q in qs) or str(t.get("question") or "")
+    parts = [asked]
+    for q in qs:
+        for o in q.get("options") if isinstance(q.get("options"), list) else []:
+            if isinstance(o, dict):
+                parts.append("%s %s" % (o.get("label") or "", o.get("description") or ""))
+    return asked, RECOMMENDED.sub(" ", "\n".join(parts))
+
+
+def ask_hits(hk, st, text):
+    """[(score, units, record)]: the active decisions, rejections and constraints of the projects in work, and the
+    other projects' and the shared rules, that cover the question above the thresholds. A decision the agent chose
+    itself is left out: it cannot answer a question for the user."""
+    ix, n = index(hk), cfg(hk, "ask_lines")
+    work = [hk.by_track(t)["name"] for t in st.get("work", {}) if hk.by_track(t)]
+    shown, rec0, extra = st.get("refs", {}), st.get("rec0", {}), getattr(hk, "ref_skip", None)
+
+    cited = {m.group(1) + m.group(2) for m in ID_REF.finditer(text)}
+
+    def skip(r):
+        if r["id"] in shown or r["id"].rsplit(":", 1)[-1] in cited:
+            return True                                     # in this context already, or named by the question itself
+        m = re.search(r":D(\d+)$", r["id"])
+        if m and r["project"] in rec0 and int(m.group(1)) > rec0[r["project"]]:
+            return True                                     # recorded by this session
+        return bool(extra and extra(r))
+
+    kinds, hits = ("decision", "rejection", "constraint"), []
+    if work:
+        hits += [x for x in ix.search(text, projects=work, kinds=kinds, limit=n, skip=skip, exclude_agent_choices=True)
+                 if x[0] >= cfg(hk, "ask_work") and len(x[1]) >= cfg(hk, "ask_units")]
+    hits += [x for x in ix.search(text, projects=work, kinds=kinds + ("rule",), others=True, limit=n, skip=skip,
+                                  exclude_agent_choices=True, applies_to=work)
+             if x[0] >= cfg(hk, "ask_other") and len(x[1]) >= cfg(hk, "ask_units")]
+    return sorted(hits, key=lambda x: -x[0])[:n]
+
+
+def ask(hk, h, st, t):
+    """Before a question: when records cover it, hand the question back once with their lines."""
+    from . import hook as H
+    asked, text = question_text(t)
+    if not asked.strip():
+        return ""
+    k = sources.h6(normalize(asked))
+    seen = st.setdefault("asked", {})
+    if k in seen:
+        return ""                                           # asked again after the records were read
+    hits = ask_hits(hk, st, text)
+    if not hits:
+        return ""
+    seen[k] = H.now()
+    st.setdefault("refs", {}).update((r["id"], seen[k]) for _, _, r in hits)
+    hk.shown_ids.update(r["id"] for _, _, r in hits)
+    hk.dirty = True
+    reason = hk.lex.layer_ask + "\n" + "\n".join(record_ref(hk, r) for _, _, r in hits)
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                              "permissionDecisionReason": reason}}, ensure_ascii=False)
+
+
+def on_post(hk, h, st):
+    """PostToolUse of a question tool: keep the answers with the session's statements."""
+    from . import hook as H
+    if hk.opts.get("ledger") is False or h.get("agent_id") or H.is_worker() or str(h.get("tool_name") or "") not in ASK_TOOLS:
+        return ""
+    resp, path, stamp = h.get("tool_response"), ledger.path_of(hk.state_path(h)), H.now()
+    answers = resp.get("answers") if isinstance(resp, dict) else None
+    if isinstance(answers, dict):
+        for q, a in answers.items():
+            ledger.add(path, "answer", a if isinstance(a, str) else json.dumps(a, ensure_ascii=False), stamp, question=str(q))
+    elif isinstance(resp, str):
+        ledger.add(path, "answer", resp, stamp)
+    return ""

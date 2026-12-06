@@ -1,0 +1,222 @@
+"""Text units for search: lower-cased ASCII words and character bigrams of everything else.
+
+Japanese has no spaces, so a query such as 「角度拘束」 is matched through its bigrams
+(角度, 度拘, 拘束). ASCII words are matched whole (``qsub``, ``D12``, ``deploy``).
+Single kanji are left out (too common to say anything).
+"""
+
+from collections import Counter, defaultdict
+import json
+import math
+import re
+import unicodedata
+
+_ASCII = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*[A-Za-z0-9_]|[A-Za-z0-9_]")
+_KANJI = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff々〆ヶ]+")
+_KATAKANA = re.compile(r"[\u30a1-\u30fa\u30fc\u31f0-\u31ff]+")
+_KANA = re.compile(r"[\u3041-\u3096]+")
+_STOP = {"the", "a", "an", "of", "to", "in", "and", "or", "is", "for", "on", "with", "it", "be", "as", "at", "by"}
+_SENTENCE_END = re.compile(r"`+[^`]*`+|[。！？]+(?![。！？」』）】])|(?<!\b[A-Za-z])[.!?]+(?=\s+[A-Z])")
+
+
+def normalize(s):
+    return unicodedata.normalize("NFKC", s or "").lower()
+
+
+def _bigrams(run):
+    return [run[i:i + 2] for i in range(len(run) - 1)]
+
+
+def units(s):
+    """The search units of a text, in order, with repeats.
+
+    ASCII words whole; bigrams inside runs of kanji and inside runs of katakana. Hiragana (particles and
+    inflections) is used only when a text has nothing else, so 「文献の番号」 gives 文献 and 番号 but not 献の or の番.
+    """
+    s = normalize(s)
+    out = [w for w in _ASCII.findall(s) if w not in _STOP]
+    for pattern in (_KANJI, _KATAKANA):
+        for run in pattern.findall(s):
+            size = len(run)
+            if size > 2:
+                out.extend(_bigrams(run))
+            elif size == 2 or pattern is _KATAKANA:
+                out.append(run)
+    if not out:
+        for run in _KANA.findall(s):
+            out.extend(_bigrams(run) if len(run) > 1 else [run])
+        out.extend(c for c in s if not c.isspace() and not c.isascii() and not _KANA.match(c))
+    return out
+
+
+_SKILL_DOCUMENTS = tuple(re.compile(pattern, re.I | re.ASCII) for pattern in (
+    r"論文|原稿|\b(?:papers?|manuscripts?)\b",
+    r"要旨|\babstracts?\b",
+))
+_SKILL_TOPICS = tuple(re.compile(pattern, re.I | re.ASCII) for pattern in (
+    r"文章|本文|執筆|書き直|\b(?:writing|drafting|prose)\b",
+    r"スライド|\bslides?\b",
+    r"ポスター|\bposters?\b",
+    r"\b(?:pptx|powerpoint)\b",
+    r"\bartifacts?\b",
+    r"図解|作図|機構図|図の|図を|図[1-9]|\b(?:diagrams?|figures?|workflows?)\b",
+    r"レイアウト|見た目|余白|幅を(?:広|狭)|横に(?:広|ひろ)|\b(?:layouts?|typography)\b",
+    r"\b(?:intro|introduction|objective)\b",
+))
+_SKILL_STOP = {"skill", "skills", "use", "tool", "task", "file", "agent", "work", "model", "si",
+               "使う", "作業", "必要", "確認", "説明", "最新", "記録", "コマ", "マン", "ンド"}
+
+
+def rank_skills(task, records):
+    """Rank skill summaries using their names and stated purposes."""
+    query = normalize(task)
+    terms = {u for u in units(query) if len(u) > 1 and not u[0].isdigit()} - _SKILL_STOP
+    if not terms:
+        return []
+    topics = {p for p in _SKILL_TOPICS if p.search(query)}
+    documents = {p for p in _SKILL_DOCUMENTS if p.search(query)}
+    index = Index(common=0.3)
+    candidates = {}
+    for r in records:
+        if r["id"] in candidates:
+            continue
+        name = normalize(r["title"])
+        description = normalize(r["text"])
+        sentences = re.split(r"。|(?<=[.!?])\s+", description, maxsplit=2)
+        lead = " ".join(sentences[:2]) if len(sentences[0]) < 100 else sentences[0]
+        direct = bool(re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", query, re.ASCII))
+        name_topics = sum(bool(p.search(name)) for p in topics)
+        main_topics = sum(bool(p.search(lead)) for p in topics)
+        other_topics = (sum(bool(p.search(description) and not p.search(lead)) for p in topics)
+                        + sum(bool(p.search(lead)) for p in documents))
+        first_terms = set(units(lead))
+        candidates[r["id"]] = (r, direct, name_topics, main_topics, other_topics, first_terms)
+        index.add(r["id"], name + "\n" + lead)
+    scores = {rid: (score, hits) for score, rid, hits in index.search(" ".join(sorted(terms)), min_units=1)}
+    ranked = []
+    for rid, (r, direct, name, main, other, first_terms) in candidates.items():
+        score, matched = scores.get(rid, (0.0, []))
+        # Two overlapping bigrams are weaker evidence than two separate matches.
+        strong = score >= 4.0 and any(a[-1] != b[0] and b[-1] != a[0]
+                                      for a in matched for b in matched if a != b and a in first_terms and b in first_terms)
+        if direct or name or main or strong:
+            value = 6 * direct + 6 * name + 4 * main + other + min(score, 6.0)
+            ranked.append((value, r, matched))
+    return sorted(ranked, key=lambda hit: (-hit[0], hit[1]["id"]))
+
+
+def term_counts(text):
+    return Counter(units(text))
+
+
+def _has_primary_terms(counts):
+    return any(u.isascii() or _KATAKANA.fullmatch(u) or (len(u) == 2 and _KANJI.fullmatch(u)) for u in counts)
+
+
+def merge_term_counts(base, extra):
+    """Combine newline-separated text counts with the same fallback as units()."""
+    base_primary = _has_primary_terms(base)
+    if base_primary != _has_primary_terms(extra):
+        return base if base_primary else extra
+    return Counter(base) + extra
+
+
+def snippet(text, hits, width=160):
+    """A window of ``text`` around the first place any of ``hits`` (search units) occurs."""
+    flat = " ".join(text.split())
+    if len(flat) <= width:
+        return flat
+    low = normalize(flat)
+    at = min([i for i in (low.find(h) for h in hits) if i >= 0] or [0])
+    start = max(0, at - width // 3)
+    piece = flat[start:start + width]
+    return ("…" if start else "") + piece + ("…" if start + width < len(flat) else "")
+
+
+def complete_excerpt(text, hits, width, *, decision=False):
+    """Fit a record or complete sentences into a budget measured as a JSON string."""
+    flat = " ".join(text.split())
+
+    def fits(piece):
+        return len(json.dumps(piece, ensure_ascii=False)) <= width
+
+    if fits(flat):
+        return flat
+    main = flat.split(" · 「", 1)[0] if decision else flat
+    if main != flat and fits(main + "…"):
+        return main + "…"
+    bounds = [0] + [m.end() for m in _SENTENCE_END.finditer(main)
+                    if not m[0].startswith("`") and m.end() < len(main)] + [len(main)]
+
+    def excerpt(left, right):
+        piece = main[bounds[left]:bounds[right]].strip()
+        return ("…" if left else "") + piece + ("…" if bounds[right] < len(flat) else "")
+
+    matches = [len(hits.intersection(units(main[left:right]))) for left, right in zip(bounds, bounds[1:])]
+    relevant = [i for i, count in enumerate(matches) if count] or [0]
+    start = max((i for i in relevant if fits(excerpt(i, i + 1))), key=matches.__getitem__, default=None)
+    if start is None:
+        return None
+    end = start + 1
+    while start and fits(excerpt(start - 1, end)):
+        start -= 1
+    while end < len(bounds) - 1 and fits(excerpt(start, end + 1)):
+        end += 1
+    return excerpt(start, end)
+
+
+class Index:
+    """An in-memory inverted index of search units with BM25-like scoring.
+
+    ``add(key, text)`` then ``search(query)`` -> [(score, key, matched_units)], best first.
+    Units in more than ``common`` of the documents are ignored (they say nothing).
+    """
+
+    def __init__(self, common=0.2):
+        self.common = common
+        self.docs = {}          # key -> {unit: count}
+        self.lengths = {}
+        self.postings = defaultdict(set)    # unit -> set(keys)
+
+    def add(self, key, text):
+        self.add_counts(key, term_counts(text))
+
+    def add_counts(self, key, counts):
+        self.lengths[key] = sum(counts.values()) or 1
+        self.docs[key] = counts
+        for u in counts:
+            self.postings[u].add(key)
+
+    def search(self, query, keys=None, min_units=2):
+        """Score the documents (only ``keys`` if given) that share query units.
+
+        A document needs ``min_units`` distinct matching units (1 when the query has only one).
+        """
+        q = list(dict.fromkeys(units(query)))
+        if not q or not self.docs:
+            return []
+        n = len(self.docs)
+        avg = sum(self.lengths.values()) / n
+        cut = max(5, self.common * n)
+        weights = {}
+        for u in q:
+            df = len(self.postings.get(u, ()))
+            if 0 < df <= cut:
+                weights[u] = math.log(1 + (n - df + 0.5) / (df + 0.5))
+        if not weights:                 # every unit is common (a small store, or the store's main subject): use them all
+            weights = {u: math.log(1 + (n - df + 0.5) / (df + 0.5))
+                       for u in q for df in [len(self.postings.get(u, ()))] if df}
+        need = 1 if len(q) == 1 or len(weights) == 1 else min(min_units, len(weights))
+        scores = {}
+        for u, w in weights.items():
+            for key in self.postings.get(u, ()):
+                if keys is not None and key not in keys:
+                    continue
+                tf = self.docs[key][u]
+                norm = tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * self.lengths[key] / avg))
+                s = scores.setdefault(key, [0.0, []])
+                s[0] += w * norm
+                s[1].append(u)
+        hits = [(round(s, 6), k, m) for k, (s, m) in scores.items() if len(m) >= need]
+        hits.sort(key=lambda h: (-h[0], h[1]))
+        return hits

@@ -1,0 +1,1482 @@
+"""Writing a project's own files: decisions, rejections, retractions, done to-dos, LOG entries, incidents, the decision
+index, and the monthly move of LOG.md.
+
+A port of the harness's ``bin/record`` and ``bin/logrotate.py``: the same formats, the same numbering and the same locks,
+so that memo-cross, the harness's tools and several agents can write one project at the same time.
+
+- Dates are today's in the configured time zone (``"timezone"`` in the config; Asia/Tokyo when a harness source is
+  configured, as the harness does; else the local time).
+- A D number is the largest one in DECISIONS.md, log/decisions_replaced.md, LOG.md and log/*.md, plus 1 (never reused).
+  Two projects can share their decision number sequence.
+- While it reads and writes, a writer holds the POSIX lock (``lockf``) on ``<project dir>/.record.lock``, and on the
+  ``.record.lock`` of the directory that holds the target of a record file that is a symlink, taken in real-path order
+  (the harness's ``bin/record`` and ``bin/logrotate.py`` take the same locks). Inside one process a thread lock is held
+  too, because POSIX locks do not exclude the threads of one process.
+- Each target is read again right before it is replaced; when one changed since the first read (another host or
+  session wrote it), the write is done again once from the current files, and refused when it changes again.
+- A file is replaced through a temporary file beside the real file (a symlinked record file stays a symlink).
+"""
+
+import argparse
+import contextlib
+import datetime
+import errno
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+
+try:
+    import fcntl
+except ImportError:                                  # not POSIX: writing project files is refused
+    fcntl = None
+
+from .i18n import tx
+from . import sources
+from .text import normalize
+from .words import JA
+
+DLINE = re.compile(r"^(- )?D(\d+) \d{4}-\d{2}-\d{2}\b")
+XLINE = re.compile(r"^(- )?× \d{4}-\d{2}-\d{2}\b")
+IDX_START, IDX_END = JA.index_start, JA.index_end
+LOCK_WAIT = 60                                       # seconds to wait for a lock another writer holds
+ROTATE_LOCK_WAIT = 30
+TRACK_BYTES, TRACK_DAYS = 8192, 14
+RECORD_FILES = ("AGENTS.md", "DECISIONS.md", "LOG.md", "ARCHIVE.md", "log")
+RELATED_TOP, RELATED_MAX = 3, 450
+RELATED_HEAD = JA.related_head
+ROTATE_DATE = re.compile(r"^## (\d{4}-\d{2}-\d{2})")
+ACTIONS = ("decide", "keywords", "retract", "done", "reject", "log", "incident", "attempt", "index", "archive")
+COMMANDS = ("record", "rotate")
+TMP_SUFFIX = ".memo-cross-tmp"
+INCIDENT_USAGE = JA.incident_usage
+
+_PROCESS_LOCK = threading.RLock()
+
+
+class WriteError(Exception):
+    """A write refused: unknown project, missing file or heading, bad arguments, a lock not had, files that kept changing."""
+
+
+class Changed(Exception):
+    """A target file changed between the first read and its replace."""
+
+
+# --- files and locks ----------------------------------------------------------------------------------
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def write(path, text):
+    """Replace path atomically, keeping its mode. A symlinked record file stays a symlink: the temporary file is made
+    beside the resolved real file, and that file is replaced."""
+    path = os.path.realpath(path)
+    mode = os.stat(path).st_mode & 0o7777 if os.path.exists(path) else 0o644
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="." + os.path.basename(path) + ".", suffix=TMP_SUFFIX)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def lock_dirs(d):
+    """{real path: dir to open .record.lock in}: d itself, plus the dir that holds the target of a record file that is a
+    symlink (for log/, the dir above the real log dir), as the harness's bin/record and logrotate.py take them."""
+    out = {os.path.realpath(d): d}
+    for n in RECORD_FILES:
+        p = os.path.join(d, n)
+        if os.path.islink(p):
+            q = os.path.dirname(os.path.realpath(p))
+            out.setdefault(q, q)
+    return out
+
+
+def _lock_one(p, t0, wait, v):
+    """(open file with the POSIX lock held, None) or (None, the reason)."""
+    if fcntl is None:
+        return None, v.lock_no_posix % p
+    try:
+        f = open(p, "a")
+    except OSError as e:
+        return None, v.lock_open_failed % (p, e)
+    while True:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f, None
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES):
+                f.close()
+                return None, v.lock_failed % (p, e)
+        if time.time() - t0 > wait:
+            f.close()
+            return None, v.lock_timeout % (wait, p)
+        time.sleep(0.2)
+
+
+def one_line(text):
+    """A field written into one line (a decision, the user's words, a rejection, a log title): line breaks become spaces,
+    so a paragraph sent as one field never splits the line or adds headings and D lines of its own."""
+    return " ".join(x.strip() for x in str(text or "").splitlines() if x.strip())
+
+
+def body_lines(lines):
+    """The lines of a log body, a line with breaks split into lines."""
+    return [y.strip() for x in lines for y in str(x).splitlines() if y.strip()]
+
+
+def take_locks(d, wait=None, also=(), v=JA):
+    """(held, None) with the project's .record.lock files held (one per dir of lock_dirs, of d and of the dirs in also,
+    in real-path order, so two writers never wait on each other), or (None, the reason). held.close() releases them."""
+    wait = LOCK_WAIT if wait is None else wait
+    t0 = time.time()
+
+    def all_dirs():
+        out = {}
+        for x in [d] + [y for y in also if os.path.isdir(y)]:
+            out.update(lock_dirs(x))
+        return out
+
+    for _ in range(3):
+        dirs = all_dirs()
+        held = contextlib.ExitStack()
+        for real in sorted(dirs):
+            f, why = _lock_one(os.path.join(dirs[real], ".record.lock"), t0, wait, v)
+            if f is None:
+                held.close()
+                return None, why
+            held.enter_context(f)
+        if all_dirs() == dirs:                       # no symlink moved while we waited
+            return held, None
+        held.close()
+    return None, v.lock_symlink_changed % d
+
+
+@contextlib.contextmanager
+def locked(d, wait=None, also=(), v=JA):
+    with _PROCESS_LOCK:
+        held, why = take_locks(d, wait, also, v)
+        if held is None:
+            raise WriteError(why)
+        with held:
+            yield
+
+
+def replace_all(writes):
+    """writes: [(path, text read first or None, new text)]. Re-read every target right before replacing any; raise
+    Changed if one differs from the first read."""
+    for path, seen, _ in writes:
+        if read(path) != seen:
+            raise Changed(path)
+    for path, _, new in writes:
+        os.makedirs(os.path.dirname(os.path.realpath(path)), exist_ok=True)
+        write(path, new)
+
+
+# --- the text of DECISIONS.md ---------------------------------------------------------------------------
+
+def sections(lines):
+    """[(heading index or -1, start, end)] for each '## ' section; the preamble has heading -1."""
+    heads = [i for i, l in enumerate(lines) if l.startswith("## ")]
+    out, prev = [], -1
+    for i in heads + [len(lines)]:
+        out.append((prev, prev + 1 if prev >= 0 else 0, i))
+        prev = i
+    return out
+
+
+def decision_sections(lines):
+    """The names and line bounds of level-two headings in a decisions file."""
+    return [(lines[h][3:].strip(), (h, s, e)) for h, s, e in sections(lines) if h >= 0]
+
+
+def style(lines, rx):
+    """('- ' or '', newest_first) from the matching lines."""
+    hits = [l for l in lines if rx.match(l)]
+    dash = sum(1 for l in hits if l.startswith("- ")) * 2 > len(hits) if hits else False
+    nums = [int(rx.match(l).group(2)) for l in hits if rx is DLINE]
+    newest_first = len(nums) >= 2 and nums[0] > nums[-1]
+    return ("- " if dash else ""), newest_first
+
+
+def insert_in(lines, s, e, new, rx, newest_first):
+    """Put new at the top or bottom of the matching lines of section [s, e)."""
+    idx = [i for i in range(s, e) if rx.match(lines[i])]
+    if not idx:
+        j = e
+        while j > s and not lines[j - 1].strip():
+            j -= 1
+        lines[j:j] = [new]
+    elif newest_first:
+        lines[idx[0]:idx[0]] = [new]
+    else:
+        lines[idx[-1] + 1:idx[-1] + 1] = [new]
+
+
+def active(line, v=JA):
+    return bool(DLINE.match(line)) and not re.match(r"^(- )?D\d+ \d{4}-\d{2}-\d{2} · " + re.escape(v.hold_marker), line)
+
+
+def index_lines(lines, v=JA):
+    """The index block for the second-level headings."""
+    out = []
+    for h, s, e in sections(lines):
+        if h < 0:
+            continue
+        ds = ["D%s" % DLINE.match(l).group(2) for l in lines[s:e] if active(l, v)]
+        xs = sum(1 for l in lines[s:e] if XLINE.match(l))
+        out.append(v.index_row(lines[h][3:].strip(), ds, xs))
+    return [v.index_start] + out + [v.index_end]
+
+
+def with_index(lines, force=False, v=JA):
+    """lines with the index block rebuilt (or put after line 1 when force); unchanged when there is no block."""
+    lines = list(lines)
+    if v.index_start in lines and v.index_end in lines:
+        a, b = lines.index(v.index_start), lines.index(v.index_end)
+        del lines[a:b + 1]
+        lines[a:a] = index_lines(lines, v)
+    elif force:
+        rest = lines[1:]
+        while rest and not rest[0].strip():
+            rest.pop(0)
+        lines = lines[:1] + [""] + index_lines(lines, v) + [""] + rest
+    return lines
+
+
+def split_ids(spec):
+    if isinstance(spec, (list, tuple)):
+        spec = ",".join(str(x) for x in spec)
+    return [x.strip() for x in re.split(r"[,、\s]+", spec or "") if x.strip()]
+
+
+def take_decisions(lines, ids, v=JA):
+    if not ids or len(ids) != len(set(ids)) or any(not re.fullmatch(r"D\d+", r) for r in ids):
+        raise WriteError(v.decision_ids_invalid)
+    moved = []
+    for r in ids:
+        hits = [l for l in lines if DLINE.match(l) and "D%s" % DLINE.match(l).group(2) == r]
+        if len(hits) != 1:
+            raise WriteError(v.decision_id_not_unique % r)
+        moved.extend(hits)
+    return [l for l in lines if l not in moved], moved
+
+
+def replaced_in_place(lines, v=JA):
+    """[(old id, new number, date, "replace" or "correct")] for the active decision lines that another decision line
+    of the same file says it replaces or corrects (「D<n> を置き換え」 / "replaces D<n>"), oldest replacement first."""
+    have = {"D%s" % DLINE.match(l).group(2) for l in lines if DLINE.match(l)}
+    out, seen = [], set()
+    for l in lines:
+        mm = re.match(r"^(?:- )?D(\d+) (\d{4}-\d{2}-\d{2})\b", l)
+        if not mm or not active(l, v):                    # a pending decision replaces nothing yet
+            continue
+        for g in sources.change_references(re.sub(r"^\s*·\s*", "", l[mm.end():]), v):
+            action = "correct" if g.group("action") in (v.correct_reference, v.correct_action) else "replace"
+            for old in re.findall(r"D\d+", g.group("ids")):
+                if old in have and old != "D" + mm.group(1) and old not in seen:
+                    seen.add(old)
+                    out.append((old, mm.group(1), mm.group(2), action))
+    return sorted(out, key=lambda x: (x[2], int(x[1])))
+
+
+def archive_write(d, moved, heading, v=JA, base=None):
+    """(path, text read, new text) of log/decisions_replaced.md with ``moved`` under ``heading``; ``base`` is a text
+    this write already changed (several headings at once)."""
+    rp = os.path.join(d, "log", "decisions_replaced.md")
+    seen = read(rp)
+    old = base if base is not None else seen if seen is not None else v.archive_title % os.path.basename(d)
+    ol = old.rstrip("\n").split("\n")
+    have = set(ol)
+    moved = [l for l in moved if l not in have]          # moved by an earlier, interrupted write
+    if not moved:
+        return rp, seen, old
+    k = next((i for i, l in enumerate(ol) if l.startswith("## ")), len(ol))
+    block = ["## " + heading] + moved + [""]
+    if k == len(ol):
+        ol += [""] + block[:-1]
+    else:
+        ol[k:k] = block
+    return rp, seen, "\n".join(ol).rstrip("\n") + "\n"
+
+
+def same_topic(lines, h, s, e, top=15, width=100, v=JA):
+    """Section [s, e)'s current decisions: newest first, each cut to width characters, top lines at most."""
+    ds = sorted((l[2:] if l.startswith("- ") else l for l in lines[s:e] if active(l, v)),
+                key=lambda l: -int(DLINE.match(l).group(2)))
+    head = v.topic_current % lines[h].strip()
+    if not ds:
+        return [head + v.topic_empty]
+    out = [head + v.topic_total % len(ds)]
+    for line in ds[:top]:
+        tag = v.choice_tag(sources.decision_by(sources.D_LINE.match(line)[3], v))
+        out.append("  " + (line[:width] + "…" if len(line) > width else line) + tag)
+    if len(ds) > top:
+        out.append(v.topic_more % (len(ds) - top))
+    return out
+
+
+# --- the text of the track and LOG.md -----------------------------------------------------------------
+
+def log_moved(d, text, title, moved, today):
+    """Prepend a dated LOG entry without changing the moved lines or existing text."""
+    lines = (text if text is not None else "# %s LOG\n" % os.path.basename(d)).splitlines(keepends=True)
+    k = next((i for i, l in enumerate(lines) if l.startswith("## ")), len(lines))
+    prefix = "".join(lines[:k])
+    sep = "" if prefix.endswith(("\n\n", "\r\n\r\n")) else "\n" if prefix.endswith("\n") else "\n\n"
+    body = "".join(l if l.endswith("\n") else l + "\n" for l in moved)
+    return prefix + sep + "## %s %s\n" % (today, title) + body + "\n" + "".join(lines[k:])
+
+
+def track_bounds(lines, anchor):
+    if not anchor:
+        return 0, len(lines)
+    heads = [(i, len(m.group(1))) for i, l in enumerate(lines)
+             if (m := re.match(r"^(#+) (.+?)\s*$", l)) and m.group(2) == anchor]
+    if len(heads) != 1:
+        return 0, 0
+    start, level = heads[0]
+    end = next((i for i in range(start + 1, len(lines))
+                if (m := re.match(r"^(#+) ", lines[i])) and len(m.group(1)) <= level), len(lines))
+    return start, end
+
+
+def track_section(lines, heading, bounds=None):
+    s, e = bounds or (0, len(lines))
+    heads = [(i, len(m.group(1))) for i in range(s, e)
+             if (m := re.match(r"^(#+) (.+?)\s*$", lines[i])) and m.group(2) == heading]
+    if len(heads) != 1:
+        return None
+    head, level = heads[0]
+    start = head + 1
+    end = next((i for i in range(start, e)
+                if (m := re.match(r"^(#+) ", lines[i])) and len(m.group(1)) <= level), e)
+    return start, end
+
+
+ITEM = re.compile(r"^(?:[-*] |\d+\. )")
+ARCHIVE_HEAD = re.compile(r"^## A(\d+)\b")
+SENTENCE_WIDTH = 120
+
+
+def first_sentence(text, width=SENTENCE_WIDTH):
+    """The first sentence of an item's text: up to the first full stop outside brackets and quotes, cut at width."""
+    s = " ".join(text.split())
+    depth = 0
+    for i, c in enumerate(s[:width]):
+        if c in "（(「『[〔":
+            depth += 1
+        elif c in "）)」』]〕":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (c in "。！？" or (c in ".!?" and s[i + 1:i + 2] in ("", " ") and i >= 8)):
+            return s[:i + 1]
+    return s if len(s) <= width else s[:width] + "…"
+
+
+def track_items(lines, start, end):
+    """[(first line, line after the last)] of the bullet and numbered items in lines[start:end].  A line right
+    under an item that does not start one continues it."""
+    out = []
+    for i in range(start, end):
+        if ITEM.match(lines[i]):
+            out.append([i, i + 1])
+        elif out and out[-1][1] == i and lines[i].strip() and not lines[i].startswith("#"):
+            out[-1][1] = i + 1
+    return [tuple(x) for x in out]
+
+
+def one_line_items(lines, spans, first, v=JA):
+    """The lines with every item of spans [(first line, line after the last, section name)] longer than one sentence
+    cut to its first sentence and a mark, and the archive entries [(number, section name, original text)].
+    An item that is one sentence already stays as it is."""
+    mark = re.compile(v.archive_mark_pattern() + r"\s*$")
+    out, moved, at, n = [], [], 0, first
+    for a, b, name in spans:
+        raw = "".join(lines[a:b])
+        lead = ITEM.match(lines[a]).group(0)
+        body = " ".join(raw[len(lead):].split())
+        body = mark.sub("", body) if b - a == 1 else body
+        sentence = first_sentence(body)
+        if b - a == 1 and sentence == body:
+            continue
+        eol = "\r\n" if lines[b - 1].endswith("\r\n") else "\n"
+        out += lines[at:a] + [lead + sentence + v.archive_mark % n + eol]
+        moved.append((n, name, raw if raw.endswith("\n") else raw + "\n"))
+        at, n = b, n + 1
+    return out + lines[at:], moved
+
+
+def status_date(line):
+    """Only a leading full date dates the line; dates in quoted history do not."""
+    m = re.match(r"^\s*(?:[-*] |\d+\. )?\[?(\d{4}-\d{2}-\d{2})\]?(?=$|\s|[:：·])", line)
+    try:
+        return datetime.date.fromisoformat(m.group(1)) if m else None
+    except ValueError:
+        return None
+
+
+def status_referenced(line, future, v=JA):
+    """Conservatively keep a line whose dates, identifiers, paths or quoted names open work still uses."""
+    tokens = re.findall(r"`([^`]+)`|" + v.quote_pattern(exclude_open=False) + r"|\[([^\]]+)\]", line)
+    refs = {x for group in tokens for x in group if x}
+    refs.update(re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.:/+-]{2,}", line))
+    refs.update(re.findall(r"\bD\d+\b", line))
+    refs.update(re.findall(r"\d{8}[_-][A-Za-z0-9_-]+", line))
+    for ref in refs:
+        if ref in ("README.md", "AGENTS.md", "DECISIONS.md", "LOG.md"):
+            continue
+        if re.search(r"(?<![A-Za-z0-9_])" + re.escape(ref) + r"(?![A-Za-z0-9_])", future):
+            return True
+    return False
+
+
+# --- LOG.md's monthly move (bin/logrotate.py) ----------------------------------------------------------
+
+def _rotate_sections(lines):
+    head, secs, cur = [], [], None
+    for l in lines:
+        if l.startswith("## "):
+            m = ROTATE_DATE.match(l)
+            cur = (m.group(1) if m else None, [l])
+            secs.append(cur)
+        elif cur is None:
+            head.append(l)
+        else:
+            cur[1].append(l)
+    return head, secs
+
+
+def _rotate_body(secs):
+    out = []
+    for _, ls in secs:
+        ls = list(ls)
+        while ls and not ls[-1].strip():
+            ls.pop()
+        out.append("\n".join(ls))
+    return "\n\n".join(out) + "\n" if out else ""
+
+
+def _nonblank(text, v):
+    import collections
+    return collections.Counter(l for l in text.split("\n") if l.strip() and not l.startswith(v.rotate_note))
+
+
+def _rotate_read(f):
+    with open(f, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _rotate_move(path, month, v):
+    """One pass of the move: (msgs, done). Nothing is written and done is False when a file changed since it was read."""
+    import collections
+    msgs = []
+    text = _rotate_read(path)
+    head, secs = _rotate_sections(text.split("\n"))
+    title = next((l for l in head if l.startswith("# ")), "# " + os.path.basename(os.path.dirname(path)) + " LOG")
+    for d, ls in secs:
+        if d is None:
+            msgs.append(v.rotate_undated % (path, ls[0][:60]))
+    old = [(d, ls) for d, ls in secs if d and d[:7] < month]
+    if not old:
+        return msgs, True
+    keep = [(d, ls) for d, ls in secs if not (d and d[:7] < month)]
+    logdir = os.path.join(os.path.dirname(path), "log")
+    by = collections.OrderedDict()
+    for d, ls in old:
+        by.setdefault(d[:7], []).append((d, ls))
+    writes, before, after = {}, _nonblank(text, v), collections.Counter()
+    seen = {path: text}
+    name = title.lstrip("# ").strip()
+    for mo, new in by.items():
+        f = os.path.join(logdir, mo + ".md")
+        cur_head, cur = [], []
+        seen[f] = None
+        if os.path.exists(f):
+            t = seen[f] = _rotate_read(f)
+            before += _nonblank(t, v)
+            cur_head, cur = _rotate_sections(t.split("\n"))
+        mtitle = next((l for l in cur_head if l.startswith("# ")), v.rotate_month_title.format(name=name, year=mo[:4], month=int(mo[5:])))
+        merged = sorted(new + cur, key=lambda s: s[0] or "", reverse=True)
+        writes[f] = mtitle + "\n\n" + _rotate_body(merged)
+        before[mtitle] += 0 if seen[f] is not None else 1
+    past = sorted(set(os.path.splitext(x)[0] for x in (os.listdir(logdir) if os.path.isdir(logdir) else [])
+                      if re.match(r"\d{4}-\d{2}\.md$", x)) | set(by), reverse=True)
+    note = v.rotate_note + v.list_separator.join("`log/%s.md`" % p for p in past) + v.rotate_note_end
+    other = [l for l in head if l.strip() and not l.startswith("# ") and not l.startswith(v.rotate_note)]
+    writes[path] = "\n\n".join([title, note] + (["\n".join(other)] if other else [])) + "\n\n" + _rotate_body(keep)
+    for t in writes.values():
+        after += _nonblank(t, v)
+    if +before != +after:
+        return msgs + [v.rotate_mismatch % path], True
+    if any((_rotate_read(f) if os.path.exists(f) else None) != t for f, t in seen.items()):
+        return msgs, False
+    os.makedirs(logdir, exist_ok=True)
+    mode = os.stat(path).st_mode & 0o7777                 # a new month file is no more open than LOG.md
+    for f, t in writes.items():
+        f = os.path.realpath(f)
+        tmp = f + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(t)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, os.stat(f).st_mode & 0o7777 if os.path.exists(f) else mode)
+        os.replace(tmp, f)
+    msgs.append(v.rotate_moved % (path, len(old), v.id_separator.join("log/%s.md" % m for m in by)))
+    return msgs, True
+
+
+def rotate_one(path, month, min_age, now=None, v=JA):
+    now = now or time.time()
+    if now - os.stat(path).st_mtime < min_age:
+        return [v.rotate_recent % (path, min_age)]
+    with _PROCESS_LOCK:
+        d = os.path.dirname(os.path.abspath(path))
+        # The harness shim supplies a two-argument lock function for this entry point.
+        held, why = take_locks(d, ROTATE_LOCK_WAIT) if v is JA else take_locks(d, ROTATE_LOCK_WAIT, v=v)
+        if held is None:
+            if why.startswith(v.lock_timeout_prefix):
+                why = v.rotate_busy % path
+            else:
+                why = why.replace(v.lock_stopped, v.rotate_deferred)
+            return [why]
+        with held:
+            for _ in range(2):
+                msgs, done = _rotate_move(path, month, v)
+                if done:
+                    return msgs
+            return msgs + [v.rotate_changed % path]
+
+
+# --- the writer ----------------------------------------------------------------------------------------
+
+def _tz(memory):
+    name = memory.config.get("timezone")
+    if name is None and any(s.get("type") == "harness" for s in memory.config.get("sources", [])):
+        name = "Asia/Tokyo"
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:                               # no zone data: the harness's zone is UTC+9 all year
+        return datetime.timezone(datetime.timedelta(hours=9)) if name == "Asia/Tokyo" else None
+
+
+def _session_line(session, v):
+    """The session line of a LOG entry: from the argument, else from the client's environment, else none."""
+    if session is not None:
+        return v.session_line % session if session.strip() else None
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    tool = "Claude" if os.environ.get("CLAUDE_CODE_SESSION_ID") else "Codex" if sid else ""
+    return v.session_tool_line % (tool, sid) if sid else None
+
+
+def parse_incident(args, v=JA):
+    """Incident CLI arguments with a search description or a reason to omit it.
+    -> (project, title, lines, affects, reason)."""
+    pos, found, reason, i = [], None, None, 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--affects":
+            if found is not None or reason is not None or i + 1 >= len(args) or not args[i + 1].strip():
+                raise WriteError(v.incident_usage)
+            value, i = args[i + 1].strip(), i + 2
+            if value == "none":
+                if i >= len(args) or not args[i].strip() or args[i].startswith("--"):
+                    raise WriteError(v.incident_usage)
+                reason, i = args[i], i + 1
+            elif v.affects_separator not in value.strip(v.affects_separator):
+                raise WriteError(v.incident_usage)
+            else:
+                found = value
+        elif arg.startswith("--"):
+            raise WriteError(v.incident_usage)
+        else:
+            pos.append(arg)
+            i += 1
+    if len(pos) < 3 or not all(x.strip() for x in pos) or (reason is None and found is None):
+        raise WriteError(v.incident_usage)
+    return pos[0], pos[1], pos[2:], ("none" if reason is not None else found), reason
+
+
+class Writer:
+    """Writes a project's DECISIONS.md, log/decisions_replaced.md, LOG.md and track as the harness's bin/record does.
+
+    Every method returns {"path", "written", "shown", "related", "warnings", "messages"}: the file written, the lines
+    written, the lines shown before writing (the topic's current decisions), the briefs of other projects' related
+    decisions, what bin/record prints on stderr, and what it prints on stdout after the shown lines."""
+
+    def __init__(self, memory, related=True, today=None, any_dir=False):
+        self.m = memory
+        self.v = memory.words
+        self.related = related
+        self._today = today
+        self.any_dir = any_dir          # bin/record: an absolute dir is written as given, inside a project or not
+
+    # --- names, dirs and dates -----------------------------------------------------------------------
+    def today(self):
+        if self._today:
+            return self._today
+        tz = _tz(self.m)
+        return (datetime.datetime.now(tz) if tz else datetime.datetime.now()).strftime("%Y-%m-%d")
+
+    def _prep(self):
+        self.m._load_hidden()
+        self.m.projects = self.m._projects()
+
+    def _rows(self):
+        """[(project, aliases text, track spec)] of every configured project, hidden or not (numbering must see them)."""
+        out = []
+        for src in self.m.config.get("sources", []):
+            t = src.get("type")
+            if t == "harness":
+                from .core import expand
+                home = expand(src.get("home", "~/harness"), self.m.base)
+                mp = expand(src.get("map") or os.path.join(home, "desk", "projects.tsv"), self.m.base)
+                lines = (sources.read_lines(mp) or [])
+                lines = [l for l in lines if not l.startswith("#")]
+                cols = [c.strip() for c in lines[0].split("\t")] if lines else []
+                for l in lines[1:]:
+                    if not l.strip():
+                        continue
+                    r = dict(zip(cols, [c.strip() for c in l.split("\t")]))
+                    if re.match(r"/\S+\.md(#.*)?$", r.get("track") or ""):
+                        out.append((r.get("project", ""), r.get(self.v.map_aliases, ""), r["track"]))
+            elif t == "project":
+                from .core import expand
+                root = expand(src["root"], self.m.base)
+                out.append((src["name"], " ".join(src.get("aliases", [])), os.path.join(root, "AGENTS.md")))
+        return out
+
+    def _map_dir(self, name):
+        for pj, aliases, track in self._rows():
+            d = os.path.dirname(track.split("#")[0])
+            names = {w.lower() for w in re.split(r"[\s,、/・]+", pj + " " + aliases) if w} | {os.path.basename(d).lower()}
+            if name.lower() in names:
+                return d
+        return None
+
+    def project_dir(self, project):
+        """(name, dir) of a project given by name, alias or an absolute dir inside a known project."""
+        v = self.v
+        from .core import MemoryError_
+        self._prep()
+        if not project or not str(project).strip():
+            raise WriteError(v.project_required)
+        project = str(project).strip()
+        if project.startswith("/"):
+            if not os.path.isdir(project):
+                raise WriteError(v.dir_missing % project)
+            name = self.m.project_of_path(project)
+            if self.any_dir:
+                return name or os.path.basename(project.rstrip("/")), project.rstrip("/")
+            if not name:
+                raise WriteError(v.dir_unknown % project)
+            return name, self.m.projects[name]["root"].rstrip("/")
+        try:
+            name = self.m.resolve(project)
+        except MemoryError_ as e:
+            hits = [n for n, p in self.m.projects.items() if os.path.basename(p["root"].rstrip("/")).lower() == project.lower()]
+            if len(hits) != 1:
+                if "several" in str(e):
+                    raise WriteError(v.project_ambiguous % (project, e))
+                raise WriteError(v.project_unknown % project)
+            name = hits[0]
+        return name, self.m.projects[name]["root"].rstrip("/")
+
+    def _check(self, *paths):
+        v = self.v
+        for p in paths:
+            if self.m._excluded(p):
+                raise WriteError(v.file_hidden % p)
+
+    def _track_source(self, d):
+        """(path, text, (start, end)) of the track of dir d: the map's track (possibly README.md#section), else AGENTS.md."""
+        path, anchor = os.path.join(d, "AGENTS.md"), ""
+        for _, _, spec in self._rows():
+            target, _, section = spec.partition("#")
+            if os.path.realpath(os.path.dirname(target)) == os.path.realpath(d):
+                path, anchor = target, section
+                break
+        text = read(path)
+        lines = text.splitlines(keepends=True) if text is not None else []
+        return path, text, track_bounds(lines, anchor)
+
+    def _shared_partner(self, d):
+        _, text, (s, e) = self._track_source(d)
+        lines = (text or "").splitlines()[s:e]
+        m = re.search(self.v.shared_number_pattern, lines[1]) if len(lines) > 1 else None
+        return self._map_dir(m.group(1)) if m else None
+
+    def _number_dirs(self, d):
+        rows = self._rows()
+        if not rows:
+            return [d]
+        dirs, seen = [d], {os.path.realpath(d)}
+        p = self._shared_partner(d)
+        if p and os.path.realpath(p) not in seen:
+            dirs.append(p)
+            seen.add(os.path.realpath(p))
+        for _, _, spec in rows:
+            other = os.path.dirname(spec.split("#")[0])
+            if os.path.realpath(other) in seen or not os.path.isdir(other):
+                continue
+            q = self._shared_partner(other)
+            if q and os.path.realpath(q) == os.path.realpath(d):
+                dirs.append(other)
+                seen.add(os.path.realpath(other))
+        return dirs
+
+    def next_d(self, d):
+        top = 0
+        for dd in map(self._records, self._number_dirs(d)):
+            files = [os.path.join(dd, "DECISIONS.md"), os.path.join(dd, "log", "decisions_replaced.md"), os.path.join(dd, "LOG.md")]
+            logd = os.path.join(dd, "log")
+            if os.path.isdir(logd):
+                files += [os.path.join(logd, f) for f in sorted(os.listdir(logd)) if f.endswith(".md")]
+            for f in files:
+                for m in re.finditer(r"(?m)(?:^|[\s" + re.escape(self.v.quote_open) + r"（(])D(\d+) \d{4}-\d{2}-\d{2}\b", read(f) or ""):
+                    top = max(top, int(m.group(1)))
+        return top + 1
+
+    # --- running one write under the locks ------------------------------------------------------------
+    def _records(self, d):
+        """The dir of the records of the project at dir d (the config's records_dir, else d itself)."""
+        if self.m.config.get("records_dir"):
+            real = os.path.realpath(d)
+            for p in self.m.projects.values():
+                if os.path.realpath(p["root"]) == real:
+                    return p["records"]
+        return d
+
+    def _locks(self, d, partners=False):
+        """The dirs to lock besides d: the partners that share its numbers, and each one's records dir (made here)."""
+        dirs = self._number_dirs(d) if partners else [d]
+        also = dirs[1:]
+        for x in dirs:
+            rd = self._records(x)
+            if rd != x:
+                os.makedirs(rd, exist_ok=True)
+                also.append(rd)
+        return also
+
+    def _run(self, d, fn, prune=True, partners=False):
+        v = self.v
+        with locked(d, also=self._locks(d, partners), v=v):
+            try:
+                res = fn()
+            except Changed:
+                try:
+                    res = fn()
+                except Changed as e:
+                    raise WriteError(v.write_changed % e)
+            res.setdefault("messages", [])
+            res.setdefault("warnings", [])
+            if prune:
+                for attempt in range(2):
+                    try:
+                        res["messages"] += self._archive_track(d)
+                        res["messages"] += self._prune_track(d)
+                        break
+                    except Changed as e:
+                        if attempt:                  # the record itself is written: report, do not fail
+                            res["warnings"].append(v.prune_changed % e)
+                res["warnings"] += self._warn_long_future(d)
+        for k in ("written", "shown", "related"):
+            res.setdefault(k, [])
+        return res
+
+    def _decisions_file(self, d):
+        v = self.v
+        path = os.path.join(self._records(d), "DECISIONS.md")
+        text = read(path)
+        if text is None:
+            raise WriteError(v.decisions_missing % path)
+        return path, text
+
+    # --- the operations -----------------------------------------------------------------------------
+    def decide(self, project, text, words="", topic=None, replaces=None, corrects=None, session=None, title=None,
+               beside=None, *, by="user", keywords=None):
+        from .index import keyword_words
+
+        v = self.v
+        if replaces and corrects:
+            raise WriteError(v.decide_one_action)
+        if by not in ("agent", "user"):
+            raise WriteError(v.decide_by_usage)
+        text, words, topic, title = one_line(text), one_line(words), one_line(topic) or None, one_line(title)
+        if not text or (by == "user" and not words):
+            raise WriteError(v.decide_usage)
+        attribution = v.agent_choice_marker if by == "agent" else v.quoted(words)
+        name, d = self.project_dir(project)
+        kws = keyword_words(one_line(keywords))
+        table = self._keywords_table(name) if kws else None
+        if keywords is not None and not kws:
+            raise WriteError(v.decide_usage)
+        if kws and not table:
+            raise WriteError(v.keywords_no_table)
+        action = "correct" if corrects else "replace" if replaces else None
+        repl = split_ids(corrects or replaces) if action else []
+        if not action and not beside:                       # an active decision on the same subject: say which it is
+            near = self._similar(name, text)
+            if near:
+                raise WriteError(v.record_similar % name + "\n" + "\n".join(near))
+        if title:                                           # the pending mark stays first, so the line stays pending
+            hold = re.match(re.escape(v.hold_marker) + r"\s*", text)
+            hold = hold.group(0) if hold else ""
+            text = hold + v.decision_title % title + text[len(hold):]
+        out = {}
+
+        def fn():
+            path, seen = self._decisions_file(d)
+            self._check(path, os.path.join(self._records(d), "log", "decisions_replaced.md"))
+            lines = seen.split("\n")
+            n = self.next_d(d)
+            moved = []
+            if action is not None:
+                lines, moved = take_decisions(lines, repl, v)
+            date = self.today()
+            what = text
+            if repl and not all(re.search(r"%s(?!\d)" % r, what) for r in repl):
+                what = v.change_line.format(ids=v.id_separator.join(repl), action=getattr(v, action + "_reference"), text=what)
+            dash, newest_first = style(lines, DLINE)
+            secs = decision_sections(lines)
+            names = [heading for heading, _ in secs]
+            if topic:
+                tgt = [bounds for heading, bounds in secs if heading == topic]
+                if not tgt:
+                    raise WriteError(v.topic_missing % (topic, v.list_separator.join(names)))
+            else:
+                tgt = [bounds for heading, bounds in secs if heading.startswith(v.decision_heading)]
+                if not tgt:
+                    if any(x != v.rejected_heading for x in names):
+                        raise WriteError(v.topic_required % v.list_separator.join(x for x in names if x != v.rejected_heading))
+                    raise WriteError(v.decision_heading_missing % (v.decision_heading, path))
+            h, s, e = tgt[0]
+            if sum(1 for l in lines[s:e] if DLINE.match(l)) >= 2:
+                _, newest_first = style(lines[s:e], DLINE)
+            body = "%s · %s" % (what, attribution)
+            new = "%sD%d %s · %s" % (dash, n, date, body)
+            shown = same_topic(lines, h, s, e, v=v)
+            insert_in(lines, s, e, new, DLINE, newest_first)
+            writes = []
+            if moved:
+                heading = v.archive_change.format(date=date, number=n, action=getattr(v, action + "_action"))
+                writes.append(archive_write(self._records(d), moved, heading, v))
+            replace_all(writes + [(path, seen, "\n".join(with_index(lines, v=v)))])
+            msgs = [v.decision_written % (path, new)]
+            if moved:
+                msgs.append(v.decision_archived % (os.path.join(self._records(d), "log", "decisions_replaced.md"), "\n".join(moved)))
+            out["wrote"] = body
+            return {"path": path, "written": [new], "shown": shown, "messages": msgs, "moved": moved, "id": "%s:D%d" % (name, n)}
+
+        res = self._run(d, fn, partners=True)
+        if kws:
+            added = self._write_keywords(table, res["id"], kws)
+            if added:
+                res["messages"].append(v.keywords_written % (table, "%s\t%s" % (res["id"], ", ".join(added))))
+        res["related"], res["related_lines"] = self._related(name, d, out.get("wrote", ""))
+        return res
+
+    def add_keywords(self, rid, text):
+        from .index import keyword_id, keyword_words
+
+        v = self.v
+        rid, words = keyword_id(rid.strip()), keyword_words(one_line(text))
+        if not rid or not words:
+            raise WriteError(v.keywords_usage)
+        self.m.refresh()
+        record = self.m.records.get(rid)
+        if record is None:
+            raise WriteError(v.keywords_unknown % rid)
+        table = self._keywords_table(record["project"], rid)
+        if not table:
+            raise WriteError(v.keywords_no_table)
+        added = self._write_keywords(table, rid, words)
+        msg = v.keywords_added % (rid, ", ".join(added)) if added else v.keywords_unchanged % rid
+        return {"messages": [msg]}
+
+    def _keywords_table(self, name, rid=None):
+        """Use the table with the record's row, the first with rows for the project, or the first configured table."""
+        from .index import keyword_rows
+
+        paths = self.m.keyword_paths()
+        project_table = None
+        for p in paths:
+            for _, row_id, _ in keyword_rows(sources.read_lines(p) or []):
+                if rid == row_id:
+                    return p
+                if name and project_table is None and row_id.startswith(name + ":"):
+                    if rid is None:
+                        return p
+                    project_table = p
+        return project_table or (paths[0] if paths else None)
+
+    def _write_keywords(self, table, rid, words):
+        """Add new words to the existing row, or append a row for this record."""
+        from .index import keyword_rows
+
+        try:
+            with locked(os.path.dirname(os.path.realpath(table)), v=self.v):
+                text = read(table) or ""
+                lines = text.splitlines(keepends=True)
+                target, seen = None, set()
+                for path in self.m.keyword_paths():
+                    rows = lines if path == table else sources.read_lines(path) or []
+                    for i, row_id, current in keyword_rows(rows):
+                        if row_id == rid:
+                            seen.update(normalize(w) for w in current)
+                            if path == table and target is None:
+                                target = i
+                added = []
+                for word in words:
+                    normalized = normalize(word)
+                    if normalized not in seen:
+                        added.append(word)
+                        seen.add(normalized)
+                if not added:
+                    return added
+                if target is None:
+                    sep = "\n" if text and not text.endswith("\n") else ""
+                    text += "%s%s\t%s\n" % (sep, rid, ", ".join(added))
+                else:
+                    old = lines[target].rstrip("\r\n")
+                    sep = ", " if old.partition("\t")[2].strip() else ""
+                    lines[target] = old + sep + ", ".join(added) + lines[target][len(old):]
+                    text = "".join(lines)
+                write(table, text)
+                return added
+        except (OSError, UnicodeError) as e:
+            raise WriteError(self.v.keywords_write_failed % (table, e)) from e
+
+    def _similar(self, name, text):
+        """The lines of the project's active decisions that share most of the new decision's words (config
+        record.confirm_similar; record.similar_min is the share, 0.5 unless set); [] when the check is off."""
+        cfg = self.m.config.get("record") or {}
+        if not cfg.get("confirm_similar"):
+            return []
+        from .index import RefIndex, lead
+        ix = RefIndex(self.m)
+        try:
+            ix.refresh()
+            hits = ix.search(text, projects=[name], kinds=("decision",), limit=3)
+        except Exception:                                   # the check never stops a record
+            return []
+        finally:
+            ix.close()
+        low = float(cfg.get("similar_min", 0.5))
+        return ["%s%s %s · %s · %s:%d" % (r["id"].rsplit(":", 1)[-1], self.v.choice_tag(r.get("by")),
+                                          r["date"], lead(r["text"], 50), r["path"], r["line"])
+                for s, us, r in hits if s >= low and len(us) >= 4]
+
+    def retract(self, project, ids, reason, session=None):
+        v = self.v
+        if not (reason or "").strip() or "\n" in reason:
+            raise WriteError(v.retract_usage)
+        name, d = self.project_dir(project)
+        ids = split_ids(ids)
+
+        def fn():
+            path, seen = self._decisions_file(d)
+            self._check(path, os.path.join(self._records(d), "log", "decisions_replaced.md"))
+            lines, moved = take_decisions(seen.split("\n"), ids, v)
+            history = archive_write(self._records(d), moved, v.archive_retract % (self.today(), reason), v)
+            replace_all([history, (path, seen, "\n".join(with_index(lines, v=v)))])
+            return {"path": history[0], "written": moved, "moved": moved,
+                    "messages": [v.decision_retracted % (history[0], "\n".join(moved))]}
+
+        return self._run(d, fn)
+
+    def reject(self, project, proposal, reason, session=None):
+        v = self.v
+        proposal, reason = one_line(proposal), one_line(reason)
+        if not proposal or not reason:
+            raise WriteError(v.reject_usage)
+        name, d = self.project_dir(project)
+
+        def fn():
+            path, seen = self._decisions_file(d)
+            self._check(path)
+            lines = seen.split("\n")
+            dash, _ = style(lines, XLINE)
+            if not any(XLINE.match(l) for l in lines):
+                dash, _ = style(lines, DLINE)
+            new = "%s× %s · %s · %s" % (dash, self.today(), proposal, reason)
+            secs = [(s, e) for h, s, e in sections(lines) if h >= 0 and lines[h][3:].strip().startswith(v.rejected_heading)]
+            if secs:
+                s, e = secs[0]
+                insert_in(lines, s, e, new, XLINE, False)
+            else:
+                while lines and not lines[-1].strip():
+                    lines.pop()
+                lines += ["", "## " + v.rejected_heading, new, ""]
+            replace_all([(path, seen, "\n".join(with_index(lines, v=v)))])
+            return {"path": path, "written": [new], "messages": [v.rejection_written % (path, new)]}
+
+        res = self._run(d, fn)
+        res["related"], res["related_lines"] = self._related(name, d, "%s · %s" % (proposal, reason))
+        return res
+
+    def log(self, project, title, lines, session=None):
+        v = self.v
+        lines = [lines] if isinstance(lines, str) else list(lines or [])
+        if not all(str(x).strip() for x in lines):
+            lines = []
+        title, lines = one_line(title), body_lines(lines)
+        if not title or not lines:
+            raise WriteError(v.log_usage)
+        body = [x if x.startswith("- ") else "- " + x for x in lines]
+        return self._entry(project, title, body, _session_line(session, v))
+
+    def _entry(self, project, title, body, sline):
+        """Put ``## <today> title``, the body lines and the session line at the top of the project's LOG.md."""
+        v = self.v
+        name, d = self.project_dir(project)
+        size = sum(len(x) for x in body)
+
+        def fn():
+            path = os.path.join(self._records(d), "LOG.md")
+            seen = read(path)
+            if seen is None:
+                raise WriteError(v.log_missing % path)
+            self._check(path)
+            block = ["## %s %s" % (self.today(), title.strip())] + body + ([sline] if sline else []) + [""]
+            ls = seen.split("\n")
+            k = next((i for i, l in enumerate(ls) if l.startswith("## ")), None)
+            if k is None:
+                while ls and not ls[-1].strip():
+                    ls.pop()
+                ls += [""] + block
+            else:
+                ls[k:k] = block
+            replace_all([(path, seen, "\n".join(ls).rstrip("\n") + "\n")])
+            warn = []
+            if len(body) > 5 or size > 600:
+                warn.append(v.log_too_long % (len(body), size))
+            return {"path": path, "written": block[:-1], "warnings": warn,
+                    "messages": [v.log_written % (path, "\n".join(block).rstrip("\n"))]}
+
+        return self._run(d, fn)
+
+    def incident_minor(self, project, title):
+        """A slip fixed at once with no effect outside the session: the LOG.md heading line alone."""
+        v = self.v
+        title = one_line(title or "")
+        if not title:
+            raise WriteError(v.incident_minor_usage)
+        return self._entry(project, v.incident_minor_prefix + title, [], None)
+
+    def attempt(self, project, path, what, outcome, session=None):
+        """A fix attempt on one file, as one LOG.md heading: ``## <today> attempt (<outcome>): <file>: <what>``. The file is
+        kept absolute (relative to the working directory when given relative), so the hooks can match it."""
+        v = self.v
+        what, path = one_line(what or ""), (path or "").strip()
+        if outcome not in ("failed", "partial", "worked") or not what or not path or "\n" in path:
+            raise WriteError(v.attempt_usage)
+        path = os.path.abspath(os.path.expanduser(path))
+        return self._entry(project, v.attempt_title % (v.attempt_outcomes[outcome], path, what), [],
+                           _session_line(session, v))
+
+    def incident(self, project, title, lines, affects, affects_none_reason=None, session=None):
+        v = self.v
+        lines = [lines] if isinstance(lines, str) else list(lines or [])
+        affects = (affects or "").strip()
+        if affects == "none":
+            if not (affects_none_reason or "").strip():
+                raise WriteError(v.incident_usage)
+            line = v.affects_none % affects_none_reason
+        elif affects and v.affects_separator in affects.strip(v.affects_separator):
+            line = v.affects_line % affects
+        else:
+            raise WriteError(v.incident_usage)
+        if not (title or "").strip() or not lines or not all(str(x).strip() for x in lines):
+            raise WriteError(v.incident_usage)
+        title = one_line(title)
+        if not re.match(r"incident\b", title, re.I):
+            title = v.incident_prefix + title
+        return self.log(project, title, v.incident_lines(lines) + [line], session=session)
+
+    def done(self, project, number, session=None):
+        v = self.v
+        number = str(number).strip()
+        if not re.fullmatch(r"[1-9]\d*", number):
+            raise WriteError(v.done_usage)
+        name, d = self.project_dir(project)
+
+        def fn():
+            path, seen, bounds = self._track_source(d)
+            if seen is None:
+                raise WriteError(v.track_missing % path)
+            lp = os.path.join(self._records(d), "LOG.md")
+            self._check(path, lp)
+            lines = seen.splitlines(keepends=True)
+            section = track_section(lines, v.track_todo, bounds)
+            if section is None:
+                raise WriteError(v.todo_section_not_unique % (v.track_todo, path))
+            s, e = section
+            hits = [i for i in range(s, e) if re.match(r"^%s\.\s" % number, lines[i])]
+            if len(hits) != 1:
+                raise WriteError(v.todo_not_unique % (v.track_todo, number, path))
+            start = hits[0]
+            end = start + 1
+            while end < e and (lines[end].startswith((" ", "\t")) or not lines[end].strip()):
+                end += 1
+            while end > start + 1 and not lines[end - 1].strip():
+                end -= 1
+            moved = lines[start:end]
+            del lines[start:end]
+            lseen = read(lp)
+            replace_all([(lp, lseen, log_moved(d, lseen, v.done_title % (v.track_todo, number), moved, self.today())),
+                         (path, seen, "".join(lines))])
+            return {"path": lp, "written": [l.rstrip("\n") for l in moved],
+                    "messages": [v.done_written % (lp, "".join(moved).rstrip("\n"))]}
+
+        return self._run(d, fn)
+
+    def index(self, project, dry_run=False, move_replaced=False):
+        v = self.v
+        name, d = self.project_dir(project)
+        if move_replaced:
+            return self._move_replaced(d, dry_run)
+
+        def fn():
+            path, seen = self._decisions_file(d)
+            self._check(path)
+            lines = seen.split("\n")
+            if not any(l.startswith("## ") and not l[3:].strip().startswith((v.decision_heading, v.rejected_heading)) for l in lines):
+                raise WriteError(v.index_requires_topics % path)
+            new = with_index(lines, force=True, v=v)
+            n = (sum(1 for h, s, e in sections(new) if h >= 0), sum(1 for l in new if active(l, v)), sum(1 for l in new if XLINE.match(l)))
+            if dry_run:
+                return {"path": path, "written": [],
+                        "messages": [v.index_dry_run % ((path,) + n)]}
+            replace_all([(path, seen, "\n".join(new))])
+            return {"path": path, "written": [], "messages": [v.index_written % ((path,) + n)]}
+
+        return self._run(d, fn, prune=not dry_run)
+
+    def _move_replaced(self, d, dry_run):
+        """Move the decision lines that a later line of DECISIONS.md replaces or corrects in its text (without
+        --replaces) verbatim to log/decisions_replaced.md, under the replacing decision's date and number."""
+        v = self.v
+
+        def fn():
+            path, seen = self._decisions_file(d)
+            rp = os.path.join(self._records(d), "log", "decisions_replaced.md")
+            self._check(path, rp)
+            lines = seen.split("\n")
+            found = replaced_in_place(lines, v)
+            if not found:
+                return {"path": path, "written": [], "messages": [v.replaced_none % path]}
+            groups, moved_all = {}, []
+            for old, new, date, action in found:
+                groups.setdefault((date, int(new), action), []).append(old)
+            if dry_run:
+                rows = [l for l in lines if DLINE.match(l) and "D%s" % DLINE.match(l).group(2) in {x[0] for x in found}]
+                return {"path": path, "written": [], "messages": [v.replaced_preview % (len(rows), path, "\n".join(rows))]}
+            text, original = None, None
+            for (date, new, action), olds in sorted(groups.items()):
+                lines, moved = take_decisions(lines, olds, v)
+                heading = v.archive_change.format(date=date, number=new, action=getattr(v, action + "_action"))
+                rp, read_text, text = archive_write(self._records(d), moved, heading, v, base=text)
+                original = read_text if original is None else original
+                moved_all += moved
+            replace_all([(rp, original, text), (path, seen, "\n".join(with_index(lines, v=v)))])
+            return {"path": rp, "written": moved_all, "moved": moved_all,
+                    "messages": [v.replaced_moved % (len(moved_all), path, rp, "\n".join(moved_all))]}
+
+        return self._run(d, fn, prune=not dry_run)
+
+    def rotate(self, paths, month=None, min_age=600, now=None):
+        """bin/logrotate.py: move the sections of months before ``month`` from each LOG.md to log/YYYY-MM.md."""
+        v = self.v
+        self._prep()
+        month = month or self.today()[:7]
+        msgs = []
+        for p in ([paths] if isinstance(paths, str) else paths):
+            if not os.path.isfile(p):
+                continue
+            logdir = os.path.join(os.path.dirname(p), "log")
+            if self.m._excluded(p) or self.m._excluded(logdir):
+                msgs.append(v.rotate_hidden % p)
+                continue
+            try:
+                msgs += rotate_one(p, month, min_age, now, v)
+            except (OSError, UnicodeDecodeError) as e:
+                msgs.append(v.rotate_error % (p, e))
+        return {"path": "", "written": [], "shown": [], "related": [], "warnings": [], "messages": msgs}
+
+    # --- the track's 8 KB rule ----------------------------------------------------------------------
+    def archive(self, project):
+        """Cut the track's items to their first sentences now (with record.archive set, every `record` entry does)."""
+        name, d = self.project_dir(project)
+        with locked(d, also=self._locks(d), v=self.v):
+            for attempt in range(2):
+                try:
+                    return {"messages": self._archive_track(d, force=True) or [self.v.archive_none % name]}
+                except Changed as e:
+                    if attempt:
+                        raise WriteError(self.v.write_changed % e)
+
+    def _archive_track(self, d, force=False):
+        """Move the full text of the state and to-do items that are longer than one sentence to ARCHIVE.md and keep
+        the first sentence with the entry's number in the track (config: record.archive)."""
+        v = self.v
+        if not (force or (self.m.config.get("record") or {}).get("archive")):
+            return []
+        path, text, bounds = self._track_source(d)
+        if text is None:
+            return []
+        ap = os.path.join(self._records(d), "ARCHIVE.md")
+        if self.m._excluded(path) or self.m._excluded(ap):
+            return []
+        lines = text.splitlines(keepends=True)
+        spans = []
+        for heading in (v.track_state, v.track_todo):
+            section = track_section(lines, heading, bounds)
+            if section is not None:
+                spans += [(a, b, heading) for a, b in track_items(lines, *section)]
+        seen = read(ap)
+        used = [int(m.group(1)) for l in (seen or "").splitlines() if (m := ARCHIVE_HEAD.match(l))]
+        used += [int(x) for x in re.findall(v.archive_mark_pattern(), "".join(lines[slice(*bounds)]))]
+        new, moved = one_line_items(lines, sorted(spans), max(used, default=0) + 1, v)
+        if not moved:
+            return []
+        within = (bounds[0], bounds[1] - (len(lines) - len(new)))        # every change is inside the track
+        state = track_section(new, v.track_state, within)
+        if state is not None and not any(l.strip() == v.archive_note for l in new[slice(*within)]):
+            new.insert(state[0], v.archive_note + "\n")
+        old = seen if seen is not None else v.track_archive_title % os.path.basename(os.path.realpath(d))
+        old += "" if old.endswith("\n") else "\n"
+        entries = "".join("\n## A%d %s %s\n%s" % (n, self.today(), name, raw) for n, name, raw in moved)
+        replace_all([(ap, seen, old + entries), (path, text, "".join(new))])
+        ids = ", ".join("A%d" % n for n, _, _ in moved)
+        return [v.archive_written.format(count=len(moved), path=ap, ids=ids)]
+
+    def _prune_track(self, d):
+        v = self.v
+        path, text, bounds = self._track_source(d)
+        if text is None:
+            return []
+        lines = text.splitlines(keepends=True)
+        size = len("".join(lines[slice(*bounds)]).encode("utf-8"))
+        if size <= TRACK_BYTES:
+            return []
+        section = track_section(lines, v.track_state, bounds)
+        future_section = track_section(lines, v.track_todo, bounds)
+        if section is None or future_section is None:
+            return []
+        lp = os.path.join(self._records(d), "LOG.md")
+        if self.m._excluded(path) or self.m._excluded(lp):
+            return []
+        future = "".join(lines[slice(*future_section)])
+        cutoff = datetime.date.fromisoformat(self.today()) - datetime.timedelta(days=TRACK_DAYS)
+        candidates = []
+        for i in range(*section):
+            dated = status_date(lines[i])
+            if dated is None or dated >= cutoff or status_referenced(lines[i], future, v):
+                continue
+            if i + 1 < section[1] and lines[i + 1].strip() and lines[i + 1].startswith((" ", "\t")):
+                continue
+            candidates.append((dated, i))
+        removed = []
+        for _, i in sorted(candidates):
+            if size < TRACK_BYTES:
+                break
+            removed.append(i)
+            size -= len(lines[i].encode("utf-8"))
+        if not removed:
+            return []
+        moved = [lines[i] for i in removed]
+        removed = set(removed)
+        new = "".join(l for i, l in enumerate(lines) if i not in removed)
+        seen = read(lp)
+        replace_all([(lp, seen, log_moved(d, seen, v.prune_title, moved, self.today())), (path, text, new)])
+        return [v.prune_written.format(path=lp, count=len(moved), text="".join(moved).rstrip("\n"))]
+
+    def _warn_long_future(self, d):
+        v = self.v
+        path, text, bounds = self._track_source(d)
+        if text is None:
+            return []
+        lines = text.splitlines(keepends=True)
+        if len("".join(lines[slice(*bounds)]).encode("utf-8")) <= TRACK_BYTES:
+            return []
+        section = track_section(lines, v.track_todo, bounds)
+        if section is None:
+            return []
+        starts = [(i, m.group(1)) for i in range(*section) if (m := re.match(r"^([1-9]\d*)\.\s", lines[i]))]
+        out = []
+        for j, (start, number) in enumerate(starts):
+            end = starts[j + 1][0] if j + 1 < len(starts) else section[1]
+            while end > start + 1 and not lines[end - 1].strip():
+                end -= 1
+            size = len("".join(lines[start:end]).encode("utf-8"))
+            if size > 1500:
+                out.append(v.todo_too_long % (number, size))
+        return out
+
+    # --- related decisions of other projects (bin/kg related) -------------------------------------------
+    def _related(self, name, d, text):
+        """Up to 3 active decisions of other projects on the same subject as the line just written, within 450
+        characters with the heading: ([briefs], [printed lines]). Nothing on no hit or on any error (the write is done)."""
+        if not self.related or not text:
+            return [], []
+        try:
+            from . import refs
+            self.m.refresh()
+            lines, ids = refs.related(self.m, d, text, self.v.related_head, RELATED_TOP, RELATED_MAX)
+            briefs = []
+            for rid in ids:
+                r = self.m.records.get(rid)
+                if r is None:
+                    continue
+                src = r["source"]
+                zoned = any(os.path.realpath(src["path"]).startswith(z + "/") for z in self.m.hidden_roots)
+                briefs.append(self.m.brief(r) if not zoned else
+                              {"id": rid, "project": r["project"], "source": "%s:%d" % (src["path"], src["line"])})
+            return briefs, lines
+        except Exception:                           # the record is written; showing related lines is optional
+            return [], []
+
+
+# --- the command line -------------------------------------------------------------------------------------
+
+def register(sub):
+    """Add `memo-cross record <action> …` (bin/record's arguments) and `memo-cross rotate …` (bin/logrotate.py's)."""
+    p = sub.add_parser("record", help=tx("add a decision, rejection, retraction, done to-do, LOG entry or incident to a "
+                                      "project's own files, write its decision index (as the harness's bin/record), "
+                                      "cut its track's items to one line each (archive), or add keywords to a record"))
+    p.add_argument("action", choices=ACTIONS)
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p = sub.add_parser("rotate", help=tx("move earlier months of LOG.md to log/YYYY-MM.md"))
+    p.add_argument("--month")
+    p.add_argument("--min-age", type=int, default=600)
+    p.add_argument("paths", nargs="*")
+
+
+def _parse_decide(rest, v, extra):
+    """(the decision and the user's words), topic, replaces, corrects; --by, --title, --beside and --keywords go
+    into `extra`."""
+    topic, repl, pos, action = None, None, [], None
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--topic" and i + 1 < len(rest):
+            topic, i = rest[i + 1], i + 2
+        elif rest[i] in ("--title", "--beside", "--keywords") and i + 1 < len(rest):
+            extra[rest[i][2:]] = rest[i + 1]
+            i += 2
+        elif rest[i] == "--by" or rest[i].startswith("--by="):
+            _, equals, by = rest[i].partition("=")
+            i += 1
+            if not equals and i < len(rest):
+                by = rest[i]
+                i += 1
+            if by not in ("agent", "user"):
+                raise WriteError(v.decide_by_usage)
+            extra["by"] = by
+        elif rest[i] in ("--replaces", "--corrects") and i + 1 < len(rest):
+            if action is not None:
+                raise WriteError(v.decide_one_action)
+            action, repl, i = rest[i], rest[i + 1], i + 2
+        else:
+            pos.append(rest[i])
+            i += 1
+    if len(pos) == 1 and extra.get("by") == "agent":
+        pos.append("")
+    if len(pos) != 2 or not pos[0].strip() or (extra.get("by") != "agent" and not pos[1].strip()):
+        raise WriteError(v.decide_usage)
+    return pos, topic, (repl if action == "--replaces" else None), (repl if action == "--corrects" else None)
+
+
+def _say(lines, stream=None):
+    stream = stream or sys.stdout
+    try:
+        if lines:
+            print("\n".join(lines), file=stream)
+            stream.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def run(memory, a):
+    """Run `memo-cross record …` or `memo-cross rotate …` and print what bin/record or logrotate.py print. Exit code."""
+    v = memory.words
+    w = Writer(memory)
+    if a.cmd == "rotate":
+        _say(w.rotate(a.paths, a.month, a.min_age)["messages"])
+        return 0
+    args = list(a.args or [])
+    try:
+        if a.action == "keywords" and args in (["--help"], ["-h"]):
+            _say([v.keywords_usage])
+            return 0
+        if not args:
+            raise WriteError(v.keywords_usage if a.action == "keywords" else v.record_usage % a.action)
+        act, pj, rest = a.action, args[0], args[1:]
+        if act == "decide":
+            extra = {}
+            (what, words), topic, repl, corr = _parse_decide(rest, v, extra)
+            res = w.decide(pj, what, words, topic=topic, replaces=repl, corrects=corr, **extra)
+        elif act == "keywords":
+            if len(args) != 2:
+                raise WriteError(v.keywords_usage)
+            res = w.add_keywords(pj, rest[0])
+        elif act == "retract":
+            if len(args) != 3 or not args[2].strip() or "\n" in args[2]:
+                raise WriteError(v.retract_usage)
+            res = w.retract(pj, args[1], args[2])
+        elif act == "done":
+            if len(args) != 2:
+                raise WriteError(v.done_usage)
+            res = w.done(pj, args[1])
+        elif act == "reject":
+            if len(args) != 3:
+                raise WriteError(v.reject_usage)
+            res = w.reject(pj, args[1], args[2])
+        elif act == "log":
+            if len(args) < 3:
+                raise WriteError(v.log_usage)
+            res = w.log(pj, args[1], args[2:])
+        elif act == "archive":
+            if len(args) != 1:
+                raise WriteError(v.archive_usage)
+            res = w.archive(pj)
+        elif act == "attempt":
+            if len(args) != 4:
+                raise WriteError(v.attempt_usage)
+            res = w.attempt(pj, args[1], args[2], args[3])
+        elif act == "incident" and "--minor" in args:
+            pos = [x for x in args if x != "--minor"]
+            if len(pos) != 2 or any(x.startswith("--") for x in pos):
+                raise WriteError(v.incident_minor_usage)
+            res = w.incident_minor(pos[0], pos[1])
+        elif act == "incident":
+            pj, title, lines, affects, reason = parse_incident(args, v)
+            res = w.incident(pj, title, lines, affects, reason)
+        else:
+            pos = [x for x in args if x not in ("--dry-run", "--move-replaced")]
+            if len(pos) != 1 or any(x.startswith("--") for x in pos):
+                raise WriteError(v.index_usage)
+            res = w.index(pos[0], dry_run="--dry-run" in args, move_replaced="--move-replaced" in args)
+    except WriteError as e:
+        sys.stderr.write("record: %s\n" % e)
+        return 2
+    _say(res.get("shown", []))
+    _say(res.get("messages", []))
+    _say(res.get("warnings", []), sys.stderr)
+    _say(res.get("related_lines", []))
+    return 0

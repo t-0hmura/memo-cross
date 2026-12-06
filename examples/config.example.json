@@ -1,0 +1,12 @@
+{
+  "store": "~/.memo-cross",
+  "hook": {"mode": "layers"},
+  "record": {"confirm_similar": true},
+  "sources": [
+    {"type": "project", "name": "petase-path", "root": "~/work/petase-path", "aliases": ["PETase path", "TS search"], "domains": ["research"]},
+    {"type": "project", "name": "petase-md", "root": "~/work/petase-md", "domains": ["research"]},
+    {"type": "project", "name": "mlip-bench", "root": "~/work/mlip-bench", "domains": ["research"]},
+    {"type": "markdown", "name": "notes", "root": "~/notes", "scope": "global"}
+  ],
+  "exclude_paths": ["~/work/petase-md/private"]
+}

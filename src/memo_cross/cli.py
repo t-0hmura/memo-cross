@@ -1,0 +1,457 @@
+"""The memo-cross command line: what an agent calls from its shell, the hook's entry, and the owner's `review`."""
+
+import argparse
+import collections
+import json
+import os
+import sys
+
+from .i18n import set_language, tx
+from . import __version__
+from .words import load_words
+from .core import DEFAULT_CONFIG, Memory, MemoryError_, expand, load_config
+from .store import REVIEW_STATES, StoreError, sha
+
+
+def _print(obj, as_json, words):
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False, indent=1))
+        return
+    for r in obj.get("results", obj.get("records", [])):
+        print("%s  [%s/%s]%s %s" % (r["id"], r["kind"], r["status"], words.choice_tag(r.get("by")), r["title"]))
+        print("    %s" % r.get("snippet", r.get("text", "")[:300]).replace("\n", " "))
+        print("    %s%s" % (r["source"], ("  (" + r["why"] + ")") if r.get("why") else ""))
+    for k in ("total", "next_cursor", "note", "missing", "truncated"):
+        if k in obj:
+            print(tx("%s: %s") % (tx(k), obj[k]))
+
+
+def _new_config(store="~/.memo-cross", language="en"):
+    return {"store": store, "keywords": os.path.join(store, "keywords.tsv"), "language": language,
+            "hook": {"mode": "layers"}, "record": {"confirm_similar": True}, "sources": []}
+
+
+def cmd_init(a):
+    path = expand(a.config or os.environ.get("MEMO_CROSS_CONFIG") or DEFAULT_CONFIG)
+    if os.path.exists(path) and not a.force:
+        print(tx("memo-cross: %s exists (use --force to overwrite)") % path, file=sys.stderr)
+        return 2
+    cfg = _new_config(a.store, a.language)
+    if a.harness:
+        cfg["sources"].append({"type": "harness", "home": a.harness})
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    store = expand(a.store, os.path.dirname(path))
+    os.makedirs(store, exist_ok=True)
+    print(tx("memo-cross: wrote %s (store %s)") % (path, store))
+    return 0
+
+
+def _sources_end(text):
+    """The offset of the "]" that closes the config's "sources" list, or None."""
+    depth, key, inside, i = 0, None, False, 0
+    try:
+        while i < len(text):
+            c = text[i]
+            if c == '"':
+                j = i + 1
+                while text[j] != '"':
+                    j += 2 if text[j] == "\\" else 1
+                if depth == 1 and text[j + 1:].lstrip().startswith(":"):
+                    key = json.loads(text[i:j + 1])
+                i = j
+            elif c in "[{":
+                depth += 1
+                inside = inside or (depth == 2 and c == "[" and key == "sources")
+            elif c in "]}":
+                if inside and depth == 2:
+                    return i
+                depth -= 1
+            i += 1
+    except (IndexError, ValueError):
+        pass
+    return None
+
+
+def _with_source(text, cfg, entry):
+    """The config's text with ``entry`` as the last line of "sources".  The rest stays as its owner wrote it;
+    a config whose list cannot be found is written anew."""
+    want = dict(cfg, sources=list(cfg.get("sources") or []) + [entry])
+    end = _sources_end(text) if text else None
+    if end is not None:
+        head = text[:end].rstrip()
+        indent = head[head.rfind("\n") + 1:]
+        indent = indent[:len(indent) - len(indent.lstrip())]
+        line = json.dumps(entry, ensure_ascii=False)
+        if head.endswith("["):
+            new = "%s\n%s  %s\n%s%s" % (head, indent, line, indent, text[end:])
+        else:
+            new = "%s,\n%s%s%s" % (head, indent, line, text[len(head):])
+        try:
+            if json.loads(new) == want:
+                return new
+        except ValueError:
+            pass
+    return json.dumps(want, ensure_ascii=False, indent=2) + "\n"
+
+
+def cmd_add(a):
+    """Register a directory as a project: one line in the config's "sources", and DECISIONS.md and LOG.md with
+    their headings when they are missing.  Files that are already there stay as they are."""
+    import re
+    try:
+        cfg, path = load_config(a.config)
+        text = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+        if not text:                                     # no config yet: start from what `init` writes
+            cfg = _new_config()
+        m = Memory(cfg, path)
+        known = m._projects()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(tx("memo-cross: %s") % e, file=sys.stderr)
+        return 2
+    root = expand(a.dir)
+    if not os.path.isdir(root):
+        print(tx("memo-cross: %s is not a directory") % root, file=sys.stderr)
+        return 2
+    name = a.name or os.path.basename(os.path.realpath(root))
+    if not re.fullmatch(r"[\w.-]+", name):
+        print(tx("memo-cross: the name %r has characters other than letters, digits, '.', '_' and '-'; give one with --name") % name,
+              file=sys.stderr)
+        return 2
+    same = next((n for n, p in known.items() if os.path.realpath(p["root"]) == os.path.realpath(root)), None)
+    if same:
+        name = same
+        print(tx("memo-cross: %s is already registered as %s") % (root, name))
+    else:
+        taken = next((n for n, p in known.items() if name == n or name in p["aliases"]), None)
+        if taken:
+            print(tx("memo-cross: the name %s is taken by %s; give another with --name") % (name, known[taken]["root"]), file=sys.stderr)
+            return 2
+        entry = {"type": "project", "name": name, "root": root}
+        if a.aliases:
+            entry["aliases"] = a.aliases
+        if a.domains:
+            entry["domains"] = a.domains
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.tmp.%d" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(_with_source(text, cfg, entry))
+        os.replace(tmp, path)
+        os.makedirs(m.store.root, exist_ok=True)
+        print(tx("memo-cross: registered %s as %s in %s") % (root, name, path))
+    v = m.words
+    rd = os.path.join(expand(cfg["records_dir"], m.base), name) if cfg.get("records_dir") else root
+    os.makedirs(rd, exist_ok=True)
+    for fname, body in (("DECISIONS.md", "# %s — %s\n\n## %s\n" % (name, v.decision_heading, v.decision_heading)),
+                        ("LOG.md", "# %s — %s\n" % (name, v.log_title))):
+        f = os.path.join(rd, fname)
+        if os.path.lexists(f):
+            print(tx("memo-cross: kept %s") % f)
+            continue
+        with open(f, "x", encoding="utf-8") as w:
+            w.write(body)
+        print(tx("memo-cross: wrote %s") % f)
+    if not os.path.lexists(os.path.join(root, "AGENTS.md")):
+        print(tx("memo-cross: %s has no AGENTS.md; a project's purpose, state and constraints are read from it (docs/records.md)") % root)
+    return 0
+
+
+def cmd_check(m, a):
+    from . import checks
+
+    m.refresh()
+    by = collections.Counter((r["project"] or r["scope"], r["kind"]) for r in m.records.values())
+    problems = checks.project_layout(m)
+    for rid, r in m.records.items():
+        for key in ("replaced_by", "supersedes"):
+            target = r.get("links", {}).get(key)
+            if target and target not in m.records:
+                problems.append(tx("%s: %s %s is not a known record") % (rid, key, target))
+        if r["status"] == "needs-review":
+            problems.append(tx("%s: changed since the owner's review; review it again") % rid)
+    problems += m.problems
+    if getattr(a, "records", False):
+        from . import refs
+        problems += checks.records(m) + refs.check(m) + refs.obsolete(m)
+    for rid in m.store.reviews():
+        if rid not in m.records:
+            problems.append(tx("reviews.md: %s is not a known record") % rid)
+    out = {"config": m.config_path, "projects": len(m.projects), "records": len(m.records),
+           "by_project_and_kind": {"%s/%s" % k: v for k, v in sorted(by.items())}, "problems": problems}
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+    else:
+        print(tx("config %s: %d projects, %d records") % (out["config"], out["projects"], out["records"]))
+        for line in problems:
+            print(tx("problem: ") + line)
+        if not problems:
+            print(tx("no problems"))
+    return 1 if problems else 0
+
+
+def cmd_review(m, a):
+    m.refresh()
+    r = m.records.get(a.id)
+    if r is None or not r.get("store"):
+        print(tx("memo-cross: %s is not a record of the store (only store records are reviewed)") % a.id, file=sys.stderr)
+        return 2
+    scope = a.scope or ("project" if r["project"] else "global")
+    if scope.startswith("project:"):
+        try:
+            scope = "project:" + m.resolve(scope[8:])
+        except MemoryError_ as e:
+            print(tx("memo-cross: %s") % e, file=sys.stderr)
+            return 2
+    elif scope.startswith("domain:"):
+        known = sorted({d for p in m.projects.values() for d in p["domains"]})
+        if scope[7:] not in known:
+            print(tx("memo-cross: unknown domain %r (known: %s)") % (scope[7:], ", ".join(known)), file=sys.stderr)
+            return 2
+    try:
+        line = m.store.review(a.id, a.state, scope, sha(r["title"] + "\n" + r["text"]), a.note)
+    except StoreError as e:
+        print(tx("memo-cross: %s") % e, file=sys.stderr)
+        return 2
+    print(line)
+    return 0
+
+
+def cmd_precheck(m, a):
+    """Each file's recorded attempts and the incidents that name it, newest first (a file with none says so)."""
+    from .index import RefIndex
+    ix = RefIndex(m)
+    ix.refresh()
+    v, out = m.words, {}
+    for path in a.paths:
+        full = os.path.abspath(os.path.expanduser(path))
+        out[full] = [{"project": p, "kind": k, "outcome": o, "date": d, "what": w, "id": i, "source": "%s:%d" % (f, n)}
+                     for p, k, o, d, w, i, f, n in ix.failures(full)]
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+    for full, rows in out.items():
+        if not rows:
+            print(v.precheck_none % full)
+            continue
+        print(full)
+        for r in rows:
+            what = v.attempt_outcomes[r["outcome"]] if r["kind"] == "attempt" else "incident"
+            print(v.precheck_line % (r["date"], what, r["what"], r["id"]))
+    return 0
+
+
+def cmd_eval(m, a):
+    """Cases: [{"query", "projects"?, "expect": [ids]}]. An empty expect list is a negative case (nothing should
+    match among the first k). Prints hits@k for positive cases and false alarms for negative ones."""
+    with open(a.cases, encoding="utf-8") as f:
+        cases = json.load(f)
+    pos = neg = hit = alarm = 0
+    rows = []
+    for c in cases:
+        res = m.search(c["query"], c.get("projects"), c.get("kinds"), c.get("statuses"), limit=a.k)
+        got = [r["id"] for r in res["results"]]
+        if c.get("expect"):
+            pos += 1
+            ok = any(e in got for e in c["expect"])
+            hit += ok
+            rows.append(("HIT " if ok else "MISS", c["query"], got[:3]))
+        else:
+            neg += 1
+            bad = bool(got) if not c.get("allow") else any(g not in c["allow"] for g in got)
+            alarm += bad
+            rows.append(("ALARM" if bad else "QUIET", c["query"], got[:3]))
+    out = {"k": a.k, "positive": pos, "hits": hit, "negative": neg, "false_alarms": alarm}
+    if a.json:
+        out["cases"] = rows
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+    else:
+        for mark, q, got in rows:
+            print("%-5s %s -> %s" % (mark, q, ", ".join(got) or "(nothing)"))
+        print(tx("hits@%d %d/%d, false alarms %d/%d") % (a.k, hit, pos, alarm, neg))
+    return 0
+
+
+def _modules():
+    """The modules that add subcommands of their own (each has COMMANDS, register(subparsers) and run(memory, args))."""
+    from . import fulltext, hook, nightly, refs, usage, visualize, writer
+    return [writer, hook, refs, fulltext, nightly, usage, visualize]
+
+
+def _language(argv):
+    """The configured language, read before the parser is built so that the help and argparse's messages are in it."""
+    config_arg = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    config_arg.add_argument("--config")
+    try:
+        cfg, _ = load_config(config_arg.parse_known_args(argv)[0].config)
+        return load_words(cfg).language
+    except (OSError, ValueError, argparse.ArgumentError):
+        return "en"
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    language = _language(argv)
+    set_language(language)
+    p = argparse.ArgumentParser(prog="memo-cross", description=tx("Decisions, rules and know-how across projects, for coding agents."))
+    p.add_argument("--config", help=tx("config file (default $MEMO_CROSS_CONFIG or %s)") % DEFAULT_CONFIG)
+    p.add_argument("--version", action="version", version="memo-cross " + __version__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("init", help=tx("write a config file"))
+    s.add_argument("--store", default="~/.memo-cross", help=tx("where new records go (default ~/.memo-cross)"))
+    s.add_argument("--harness", help=tx("read an existing harness (its desk/projects.tsv, tracks, decisions, logs)"))
+    s.add_argument("--language", choices=("en", "ja"), default="en", help=tx("the language of the records, the output and the help (default en)"))
+    s.add_argument("--force", action="store_true")
+    s = sub.add_parser("search", help=tx("search records"))
+    s.add_argument("query")
+    s.add_argument("-p", "--project", action="append", dest="projects")
+    s.add_argument("-k", "--kind", action="append", dest="kinds")
+    s.add_argument("-s", "--status", action="append", dest="statuses")
+    s.add_argument("-n", "--limit", type=int, default=10)
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("recall", help=tx("what applies to the work at hand in a project"))
+    s.add_argument("project")
+    s.add_argument("--task", default="")
+    s.add_argument("--command", default="")
+    s.add_argument("--path")
+    s.add_argument("--json", action="store_true", help=tx("the matching records as JSON (as before the layered hook)"))
+    s = sub.add_parser("note", help=tx("write know-how, a rule proposal or a note into the store"))
+    s.add_argument("kind")
+    s.add_argument("title")
+    s.add_argument("--project", default="")
+    s.add_argument("--body", default="", help=tx("the text; '-' reads it from standard input"))
+    s.add_argument("--conditions", default="", help=tx("when it applies, and when not"))
+    s.add_argument("--source", action="append", dest="sources", help=tx("an id or a path this record rests on"))
+    s.add_argument("--supersedes", default="", help=tx("the id of a store record this one corrects"))
+    s.add_argument("--key", default="", help=tx("a retry with the same key returns what the first call wrote"))
+    s = sub.add_parser("used", help=tx("note that a record shaped what you did"))
+    s.add_argument("id")
+    s.add_argument("outcome", choices=["applied", "not_applicable", "verified"])
+    s.add_argument("--note", default="")
+    s.add_argument("--project")
+    s = sub.add_parser("read", help=tx("read records by id"))
+    s.add_argument("ids", nargs="+")
+    s.add_argument("--history", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("review", help=tx("(owner) set the stage of a store record: %s") % ", ".join(REVIEW_STATES))
+    s.add_argument("id")
+    s.add_argument("state", choices=REVIEW_STATES)
+    s.add_argument("--scope", help=tx("project, domain:<name> or global (default: the record's own)"))
+    s.add_argument("--note", default="")
+    s = sub.add_parser("check", help=tx("counts and problems (missing roots, broken links, records to review again)"))
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--records", action="store_true", help=load_words({"language": language}).check_records_help)
+    s = sub.add_parser("statements", help=tx("list or delete the hook's saved statements"))
+    s.add_argument("--older-than", type=int, metavar="DAYS", default=30, help=tx("file age in days (default 30; 0 selects all)"))
+    s.add_argument("--delete", action="store_true", help=tx("remove the selected statement files"))
+    s = sub.add_parser("reconcile", help=tx("list project records to check against their sources"))
+    s.add_argument("project", nargs="?", help=tx("project to check (default: all configured projects)"))
+    s.add_argument("--limit", type=int, help=tx("maximum records to list"))
+    s.add_argument("--json", action="store_true")
+    modules = _modules()
+    for mod in modules:
+        mod.register(sub)
+    from . import setup
+    setup.register(sub)
+    s = sub.add_parser("add", help=tx("register a directory as a project (a config entry, DECISIONS.md and LOG.md)"))
+    s.add_argument("dir", nargs="?", default=".", help=tx("the project's directory (default: the working directory)"))
+    s.add_argument("--name", help=tx("the project's name (default: the directory's name)"))
+    s.add_argument("--alias", action="append", dest="aliases", metavar="ALIAS", help=tx("another name the project goes by (repeatable)"))
+    s.add_argument("--domain", action="append", dest="domains", metavar="DOMAIN", help=tx("a domain whose shared rules apply (repeatable)"))
+    s = sub.add_parser("precheck", help=tx("the failed, partial and worked attempts and the incidents recorded on files"))
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("eval", help=tx("hits@k and false alarms of a JSON list of search cases"))
+    s.add_argument("cases")
+    s.add_argument("-k", type=int, default=5)
+    s.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    if a.cmd == "statements" and a.older_than < 0:
+        p.error(tx("--older-than must be non-negative"))
+    if a.cmd == "reconcile" and a.limit is not None and a.limit < 0:
+        p.error(tx("reconcile --limit must be non-negative"))
+    if a.cmd == "init":
+        return cmd_init(a)
+    if a.cmd == "add":
+        return cmd_add(a)
+    if a.cmd == "setup":
+        return setup.run(a)
+    if a.cmd in ("hook", "brief"):                       # fail-open: never stop the client over a bad config
+        from . import hook
+        if a.cmd == "hook":
+            if a.dry_run and a.prompt is None:
+                p.error(tx("hook --dry-run requires --prompt"))
+            if not a.dry_run and any(x is not None for x in (a.prompt, a.cwd, a.tool_command)):
+                p.error(tx("hook --prompt, --cwd and --tool-command require --dry-run"))
+        return hook.run(a.config, a)
+    try:
+        cfg, path = load_config(a.config)
+        m = Memory(cfg, path)
+    except (OSError, ValueError) as e:
+        print(tx("memo-cross: %s") % e, file=sys.stderr)
+        return 2
+    for mod in modules:
+        if a.cmd in mod.COMMANDS:
+            return mod.run(m, a)
+    try:
+        if a.cmd == "search":
+            _print(m.search(a.query, a.projects, a.kinds, a.statuses, a.limit), a.json, m.words)
+        elif a.cmd == "recall":
+            if (m.config.get("hook") or {}).get("mode") == "layers":    # the text and the JSON hold the same records
+                from . import hook, selector
+                hk = hook.Hook(m, "claude")
+                selector.index(hk).refresh()
+                if a.json:
+                    print(json.dumps(selector.recall_data(hk, a.project, a.task, a.command, a.path or ""),
+                                     ensure_ascii=False, indent=1))
+                else:
+                    print(selector.recall(hk, a.project, a.task, a.command, a.path or ""))
+            else:
+                print(json.dumps(m.recall(a.project, a.path, a.task, a.command), ensure_ascii=False, indent=1))
+        elif a.cmd == "note":
+            body = sys.stdin.read() if a.body == "-" else a.body
+            print(json.dumps(m.record_from(dict(vars(a), body=body)), ensure_ascii=False, indent=1))
+        elif a.cmd == "used":
+            print(json.dumps(m.mark_used(a.id, a.outcome, a.note, a.project), ensure_ascii=False, indent=1))
+        elif a.cmd == "read":
+            out = m.read(a.ids, a.history)
+            if a.json:
+                print(json.dumps(out, ensure_ascii=False, indent=1))
+            else:
+                for r in out["records"]:
+                    tag = m.words.choice_tag(r.get("by"))
+                    print(tx("%s  [%s/%s]%s %s\n%s\n%s  revision %s\n") % (r["id"], r["kind"], r["status"], tag, r["title"],
+                                                                       r["text"], r["source"], r["revision"]))
+                for k in ("note", "truncated"):
+                    if k in out:
+                        print("%s: %s" % (k, out[k]))
+        elif a.cmd == "review":
+            return cmd_review(m, a)
+        elif a.cmd == "check":
+            return cmd_check(m, a)
+        elif a.cmd == "statements":
+            from . import ledger
+            return ledger.manage(m, a.older_than, a.delete)
+        elif a.cmd == "reconcile":
+            from . import checks
+            limit = checks.RECONCILE_LIMIT if a.limit is None else a.limit
+            try:
+                rows = checks.reconcile(m, a.project, limit)
+            except OSError as e:
+                print(tx("memo-cross reconcile: %s") % e, file=sys.stderr)
+                return 2
+            if a.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=1))
+            else:
+                for row in rows:
+                    print("%s\t%s\t%s\t%s" % (row["id"], row["date"] or m.words.date_unrecorded,
+                                                m.words.list_separator.join(row["reasons"]), row["source"]))
+        elif a.cmd == "eval":
+            return cmd_eval(m, a)
+        elif a.cmd == "precheck":
+            return cmd_precheck(m, a)
+    except MemoryError_ as e:
+        print(tx("memo-cross: %s") % e, file=sys.stderr)
+        return 1
+    return 0

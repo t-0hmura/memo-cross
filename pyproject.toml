@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memo-cross"
+version = "0.1.0"
+description = "Shared memory for AI agents across projects"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "Takuto Ohmura"}]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX",
+]
+
+[project.urls]
+Repository = "https://github.com/t-0hmura/memo-cross"
+Issues = "https://github.com/t-0hmura/memo-cross/issues"
+
+[project.scripts]
+memo-cross = "memo_cross.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/memo-cross/skill/memo-cross" = ["skills/memo-cross/SKILL.md"]

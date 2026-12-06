@@ -1,0 +1,870 @@
+"""The layered hook (hook.mode "layers"): state, required rules, one-line references, the session's statements."""
+
+import datetime
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from helpers import harness_copy
+from memo_cross import hook, ledger, selector
+from memo_cross.core import Memory
+from memo_cross.index import RefIndex, key, lead
+
+
+def write(path, text, mode="w"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, mode, encoding="utf-8") as f:
+        f.write(text)
+
+
+class LayersTest(unittest.TestCase):
+    def setUp(self):
+        self.root = harness_copy()
+        self.work = tempfile.mkdtemp(prefix="memocross_w_")
+        self.alpha = os.path.join(self.root, "projects", "alpha")
+        self.beta = os.path.join(self.root, "projects", "beta")
+        self.cfg = {"store": os.path.join(self.work, "store"), "state_dir": os.path.join(self.work, "state"),
+                    "index_dir": os.path.join(self.work, "index"), "language": "ja",
+                    "hook": {"mode": "layers"}, "sources": [{"type": "harness", "home": self.root}]}
+        self.index().refresh()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def index(self, cfg=None):
+        return RefIndex(Memory(cfg or self.cfg, "test"))
+
+    def hk(self, tool="claude", cfg=None):
+        return hook.Hook(Memory(cfg or self.cfg, "test"), tool)
+
+    def run_hook(self, event, tool="claude", cfg=None, cwd=None, **fields):
+        h = dict({"hook_event_name": event, "session_id": "s1", "cwd": cwd or self.work}, **fields)
+        return self.hk(tool, cfg).run(h)
+
+    def prompt(self, text, **kw):
+        return self.run_hook("UserPromptSubmit", prompt=text, **kw)
+
+    def tool(self, name, **kw):
+        cwd = kw.pop("cwd", None)
+        out = self.run_hook("PreToolUse", tool_name=name, tool_input=kw, cwd=cwd)
+        return json.loads(out)["hookSpecificOutput"] if out else {}
+
+    def state(self):
+        with open(self.hk().state_path({"session_id": "s1"}), encoding="utf-8") as f:
+            return json.load(f)
+
+    # --- state -----------------------------------------------------------------------------------------
+    def session(self, start, sid, tool="claude", cfg=None):
+        """The hook's output for the first prompt and after a compaction, in a session that started in directory start."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            if start:
+                os.environ["CLAUDE_PROJECT_DIR"] = start
+            first = self.prompt("alpha の続き", tool=tool, cfg=cfg, session_id=sid)
+            return first, self.run_hook("SessionStart", tool=tool, cfg=cfg, source="compact", session_id=sid)
+
+    def test_a_track_claude_code_loads_itself_is_a_notice_with_the_lookup_and_the_domain_rules(self):
+        track, sub = os.path.join(self.alpha, "AGENTS.md"), os.path.join(self.alpha, "sub")
+        os.makedirs(sub)
+        write(os.path.join(self.root, "RESEARCH.md"), "\n## 各 project の track から移した規則\n### alpha から\n- Domain-only rule.\n", "a")
+        for i, start in enumerate((self.alpha, sub)):           # the session started in the project or below it
+            for out in self.session(start, "n%d" % i):
+                with self.subTest(start=start):
+                    self.assertIn("project alpha の track（%s）は Claude Code の読み込み対象" % track, out)
+                    self.assertIn("有効な決定 ", out)
+                    self.assertIn("Domain-only rule.", out)
+                    self.assertNotIn("Compare the barrier with the mutant", out)
+        user = os.path.join(self.root, ".claude", "CLAUDE.md")             # the user's own file, above the project: it does not count
+        write(user, "# my notes\n")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": os.path.dirname(user)}):
+            self.assertIn("Claude Code の読み込み対象", self.session(self.alpha, "n8")[1])
+        self.assertNotIn("Claude Code の読み込み対象", self.session(self.alpha, "n7")[1])    # the same file as a project's .claude/CLAUDE.md counts
+        os.remove(user)
+        write(os.path.join(self.alpha, "CLAUDE.md"), "@AGENTS.md\n")       # Claude Code reads the track through the import
+        self.assertIn("Claude Code の読み込み対象", self.session(self.alpha, "n9")[1])
+
+    def test_a_track_claude_code_does_not_load_keeps_its_state(self):
+        off = dict(self.cfg, hook={"mode": "layers", "native_track": "off"})
+        for i, (start, tool, cfg, own) in enumerate([
+            (self.alpha, "codex", self.cfg, ""),                 # another client
+            (self.alpha, "claude", off, ""),                     # turned off
+            ("", "claude", self.cfg, ""),                        # the start directory is unknown
+            (self.root, "claude", self.cfg, ""),                 # the track is in a subdirectory: loaded only on a read there
+            (self.alpha, "claude", self.cfg, os.path.join(self.alpha, "CLAUDE.md")),          # read in place of AGENTS.md
+            (self.alpha, "claude", self.cfg, os.path.join(self.root, "CLAUDE.local.md")),     # also when it is above
+        ]):
+            with self.subTest(i=i):
+                if own:
+                    write(own, "# notes\n")
+                for out in self.session(start, "k%d" % i, tool, cfg):
+                    self.assertIn("Compare the barrier with the mutant", out)
+                    self.assertNotIn("自分で読み込む", out)
+                if own:
+                    os.remove(own)
+
+    def test_first_named_project_is_entered_and_its_state_printed_once(self):
+        self.assertEqual(self.run_hook("SessionStart", source="startup"), "")
+        out = self.prompt("Alpha の結果を見て")
+        self.assertIn("project alpha の状態", out)
+        self.assertIn("S1 Use an angle restraint", out)
+        self.assertIn("Compare the barrier with the mutant", out)
+        self.assertIn("the restrained MD of the wild type", out)
+        self.assertNotIn("runs/：the MD runs", out)                 # the other sections stay in the file
+        self.assertEqual(self.prompt("alpha をもう一度"), "")
+        write(os.path.join(self.alpha, "AGENTS.md"), "\n- 2026-11-27：新しい行\n", "a")
+        self.assertEqual(self.prompt("al の続きは？"), "")          # a changed file does not print the state again
+
+    def test_a_project_only_named_is_one_line(self):
+        self.prompt("alpha の結果を見て")
+        out = self.prompt("beta でも同じ図にしたい")
+        self.assertNotIn("project beta の状態", out)
+        self.assertIn("- project beta · docs site", out)
+        self.assertIn(os.path.join(self.beta, "AGENTS.md"), out)
+        self.assertLess(len(out), 400)
+        self.assertEqual(self.prompt("beta の図はどう？"), "")      # once per context
+
+    def test_moving_to_a_project_enters_it(self):
+        self.prompt("alpha の結果を見て")
+        out = self.prompt("次は beta の README を直して")
+        self.assertIn("project beta の状態", out)
+        self.assertEqual(sorted(os.path.basename(os.path.dirname(t)) for t in self.state()["work"]), ["alpha", "beta"])
+
+    def test_an_ordinary_prompt_gets_nothing(self):
+        self.prompt("alpha の結果を見て")
+        for text in ("ありがとう", "それでお願い", "図の色を青にして"):
+            self.assertEqual(self.prompt(text), "")
+
+    def test_recall_words_print_the_state_of_the_projects_in_work(self):
+        self.prompt("alpha の結果を見て")
+        self.assertIn("project alpha の状態", self.prompt("前に決めたこと覚えてる？"))
+
+    def test_state_heading_has_track_date_and_conflict_guidance(self):
+        track = os.path.join(self.alpha, "AGENTS.md")
+        stamp = datetime.datetime(2025, 8, 6, 12).timestamp()
+        os.utime(track, (stamp, stamp))
+        for lang, advice in [
+            ("ja", "記録と file・code、決定、制約の食い違いは報告が必要"),
+            ("en", "If a record, the files or code, a decision and a constraint disagree, report it."),
+        ]:
+            with self.subTest(lang=lang):
+                cfg = dict(self.cfg, language=lang)
+                head, sentence, *_ = self.prompt("alpha", cfg=cfg, session_id=lang).splitlines()
+                self.assertIn("2025-08-06", head)
+                self.assertEqual(sentence, advice)
+                code, output, _ = self.cli("recall", "alpha", cfg=cfg)
+                self.assertEqual(code, 0)
+                self.assertEqual(output.splitlines()[0], advice)
+                self.assertEqual(output.count(advice), 1)
+
+    def test_state_keeps_only_the_newest_entries_and_fits_the_cap(self):
+        rows = "".join("- 2026-02-%02d：entry %d %s\n" % (i, i, "x" * 300) for i in range(1, 9))
+        with open(os.path.join(self.alpha, "AGENTS.md"), encoding="utf-8") as f:
+            text = f.read()
+        write(os.path.join(self.alpha, "AGENTS.md"), text.replace("- 2026-01-10：", rows + "- 2026-01-10："))
+        out = self.prompt("alpha の続き")
+        self.assertIn("entry 8", out)
+        self.assertIn("entry 7", out)
+        self.assertNotIn("entry 6", out)
+        self.assertIn("新しい 2 項目", out)
+        small = dict(self.cfg, hook={"mode": "layers", "layers": {"state_max": 700}})
+        out = self.run_hook("UserPromptSubmit", prompt="alpha の続き", cfg=small, session_id="s2")
+        self.assertLessEqual(len(out), 700)
+        self.assertIn("S1 Use an angle restraint", out)             # the constraints come first
+
+    def test_writing_in_a_project_enters_it_unless_the_track_was_read(self):
+        out = self.tool("Edit", file_path=os.path.join(self.alpha, "notes.md"))
+        self.assertIn("project alpha の状態", out["additionalContext"])
+        self.assertEqual(self.tool("Edit", file_path=os.path.join(self.alpha, "notes.md")), {})
+        self.assertEqual(self.tool("Read", file_path=os.path.join(self.beta, "AGENTS.md")), {})
+        self.assertEqual(self.tool("Write", file_path=os.path.join(self.beta, "x.md")), {})
+        self.assertIn(os.path.join(self.beta, "AGENTS.md"), self.state()["work"])
+
+    def test_work_that_goes_on_in_a_project_keeps_it_first_after_a_compaction(self):
+        names = ["p%s" % c for c in "abcdefghi"]
+        with open(os.path.join(self.root, "desk", "projects.tsv"), "a", encoding="utf-8") as f:
+            for n in names + ["pj"]:
+                root = os.path.join(self.root, "projects", n)
+                f.write("%s\t%s\t%s/AGENTS.md\tソフトウェア\tproject %s\n" % (n, n, root, n))
+                write(os.path.join(root, "AGENTS.md"), "# %s — a project\n\n## 現状\n- 2026-01-11：the state of %s.\n" % (n, n))
+        root = lambda n: os.path.join(self.root, "projects", n)
+        clock = iter("2026-11-30T04:%02d:00" % i for i in range(60))
+        with mock.patch.object(hook, "now", side_effect=lambda: next(clock)):
+            for n in names:                                 # one line written in each of nine projects, pa first
+                self.tool("Edit", file_path=os.path.join(root(n), "DECISIONS.md"))
+            self.tool("Edit", file_path=os.path.join(root("pa"), "notes.md"))      # then the work goes on in pa
+            first = self.state()["work"][os.path.join(root("pa"), "AGENTS.md")]
+            self.tool("Bash", command="cd %s && ls runs" % root("pa"))
+            self.tool("Bash", command="ls", cwd=root("pa"))
+            self.tool("Bash", command="wc -c %s/AGENTS.md %s/AGENTS.md" % (root("pb"), root("pc")))   # only names their paths
+            self.tool("Bash", command="cd %s && ls" % root("pj"))                  # a shell call does not enter a project
+            work = self.state()["work"]
+            self.assertGreater(work[os.path.join(root("pa"), "AGENTS.md")], first)
+            self.assertEqual(max(work, key=work.get), os.path.join(root("pa"), "AGENTS.md"))
+            self.assertNotIn(os.path.join(root("pj"), "AGENTS.md"), work)
+            self.assertEqual(work[os.path.join(root("pb"), "AGENTS.md")], "2026-11-30T04:01:00")   # as it was
+            self.tool("Bash", command="git -C %s/repo status" % root("pc"))
+            self.assertGreater(self.state()["work"][os.path.join(root("pc"), "AGENTS.md")], "2026-11-30T04:02:00")
+            self.tool("Edit", file_path=os.path.join(root("pa"), "notes.md"))
+            small = dict(self.cfg, hook={"mode": "layers", "layers": {"state_max": 700}})
+            out = self.run_hook("SessionStart", source="compact", cfg=small)
+        self.assertIn("project pa の状態", out)
+        self.assertLess(out.index("project pa の状態"), out.index("project pi の状態") if "project pi の状態" in out
+                        else out.index("省いた状態"))
+        self.assertNotIn(os.path.join(root("pa"), "AGENTS.md"), out[out.index("省いた状態"):])
+
+    def test_the_order_of_the_projects_in_work_is_exact_within_a_minute(self):
+        a, b = os.path.join(self.alpha, "AGENTS.md"), os.path.join(self.beta, "AGENTS.md")
+        for sec, root in ((5, self.alpha), (20, self.beta), (40, self.alpha)):
+            with mock.patch.object(hook, "now", return_value="2026-11-30T04:00:%02d" % sec):
+                self.tool("Edit", file_path=os.path.join(root, "notes.md"))
+        self.assertEqual(self.state()["work"], {a: "2026-11-30T04:00:40", b: "2026-11-30T04:00:20"})
+        with mock.patch.object(hook, "now", return_value="2026-11-30T04:00:50"):
+            self.tool("Edit", file_path=os.path.join(self.alpha, "notes.md"))
+        self.assertEqual(self.state()["work"][a], "2026-11-30T04:00:40")        # the newest one: once a minute
+
+    def test_the_state_at_a_write_stays_within_the_total_with_the_rules(self):
+        write(os.path.join(self.root, "skills", "jobs", "SKILL.md"), "\n".join(
+            ["---", "name: jobs", "description: Submitting jobs.", "---", "# jobs", "", "## 必ず守る（場面：ジョブ）"]
+            + ["- rule %d %s" % (i, "x" * 180) for i in range(19)]) + "\n")
+        track = os.path.join(self.alpha, "AGENTS.md")
+        with open(track, encoding="utf-8") as f:
+            text = f.read()
+        write(track, text.replace("1. Compare the barrier with the mutant.", "\n".join(
+            "%d. to-do %s" % (i, "y" * 150) for i in range(1, 61))))
+        cfg = dict(self.cfg, scenes=[{"name": "ジョブ", "paths": ["*.pbs"], "projects": "*",
+                                      "rules": os.path.join(self.root, "skills", "jobs", "SKILL.md")}])
+        out = self.run_hook("PreToolUse", cfg=cfg, tool_name="Write", tool_input={"file_path": os.path.join(self.alpha, "run.pbs")})
+        text = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("rule 18", text)
+        self.assertIn("project alpha の状態", text)
+        self.assertIn("S1 Use an angle restraint", text)                  # the constraints first, the to-dos cut
+        self.assertNotIn("60. to-do", text)
+        self.assertGreater(len(text), 8000)
+        self.assertLessEqual(len(text), hook.TOTAL["claude"])
+
+    def test_a_worker_gets_no_state(self):
+        with mock.patch.dict(os.environ, {"MEMO_CROSS_WORKER": "1"}):
+            out = self.prompt("alpha の結果を見て")
+        self.assertNotIn("memo-cross：project ", out)
+
+    # --- references --------------------------------------------------------------------------------------
+    def test_names_are_matched_across_spelling(self):
+        self.prompt("alpha の結果を見て")
+        out = self.prompt("md tool の設定と Lee 2021 barriers の論文、あと 10.1000/EXAMPLE.1 を見て")
+        self.assertIn("- 知識 mdtool.md", out)
+        self.assertIn("- 棚にある論文 Lee_2021_barriers", out)
+        self.assertIn("- 棚にある論文 Smith_2020_rates", out)
+        self.assertEqual(self.prompt("MDTool はどう？"), "")        # in this context already
+        self.assertEqual(key("Mace polar"), key("MACE-POLAR"))
+        self.assertEqual([n["label"] for _, n in self.index().names_in("arXiv:2101.00001v2 を読む")], ["Lee_2021_barriers"])
+
+    def test_a_name_inside_a_longer_name_is_left_out(self):
+        write(os.path.join(self.root, "skills", "jobs-array", "SKILL.md"),
+              "---\nname: jobs-array\ndescription: Array jobs.\n---\n\n# jobs-array\n")
+        ix = self.index()
+        ix.refresh()
+        labels = lambda text: [n["label"] for _, n in ix.names_in(text) if n["kind"] == "skill"]
+        self.assertEqual(labels("jobs array で流す"), ["jobs-array"])
+        self.assertEqual(labels("jobs array と、別に jobs も見る"), ["jobs-array", "jobs"])
+
+    def test_skill_and_decision_numbers(self):
+        self.prompt("alpha の結果を見て")
+        out = self.prompt("jobs skill を使う。D3 はどうなった？")
+        self.assertIn("- skill jobs · Submitting jobs.", out)
+        self.assertIn("- 決定 alpha:D3 · 2026-01-08", out)
+        self.assertIn("DECISIONS.md:", out)
+        self.assertNotIn("cluster radius is 6 Å · 「", out)          # a line, not the body with its quote
+
+    def test_a_decision_number_with_its_project(self):
+        self.assertIn("- 決定 alpha:D3 · 2026-01-08", self.prompt("alpha:D3 はどうなった？"))
+
+    def test_references_stay_within_the_caps(self):
+        self.prompt("alpha の結果を見て")
+        out = self.prompt("mdtool, jobs, Lee_2021_barriers, Smith_2020_rates, beta, D2, D3, S1")
+        self.assertLessEqual(len([l for l in out.splitlines() if l.startswith("- ")]), 5)
+        self.assertLessEqual(len(out), 600)
+
+    def test_reference_dates_come_from_the_decision_and_the_referenced_files(self):
+        files = {
+            "- project beta": os.path.join(self.beta, "AGENTS.md"),
+            "- 知識 mdtool.md": os.path.join(self.root, "knowledge", "tools", "mdtool.md"),
+            "- skill jobs": os.path.join(self.root, "skills", "jobs", "SKILL.md"),
+            "- 棚にある論文 Lee_2021_barriers": os.path.join(
+                self.root, "bookshelf", "enzymes", "kinetics", "Lee_2021_barriers", "ABSTRACT.md"),
+        }
+        stamp = datetime.datetime(2025, 8, 6, 12).timestamp()
+        for path in files.values():
+            os.utime(path, (stamp, stamp))
+        self.prompt("alpha")
+        cfg = dict(self.cfg, hook={"mode": "layers", "layers": {"ref_max": 1400}})
+        out = self.prompt("beta と mdtool と jobs と Lee_2021_barriers と D3", cfg=cfg)
+        for label in files:
+            line = next((line for line in out.splitlines() if line.startswith(label)), "")
+            self.assertTrue(line, out)
+            self.assertTrue(line.endswith(" · 2025-08-06"), line)
+        decision = next(line for line in out.splitlines() if line.startswith("- 決定 alpha:D3"))
+        self.assertEqual(decision.count("2026-01-08"), 1)
+        self.assertNotIn("2025-08-06", decision)
+
+    def test_reference_dates_do_not_displace_lines_or_repeat_a_date(self):
+        for session in ("baseline", "limited", "dated"):
+            self.prompt("alpha", session_id=session)
+        text = "jobs と mdtool"
+        with mock.patch.object(selector, "file_date", return_value=""):
+            original = self.prompt(text, session_id="baseline")
+        cfg = dict(self.cfg, hook={"mode": "layers", "layers": {"ref_max": len(original) + 1}})
+        with mock.patch.object(selector, "file_date", return_value="2025-08-06"):
+            self.assertEqual(self.prompt(text, cfg=cfg, session_id="limited"), original)
+            dated = self.prompt(text, session_id="dated")
+            self.assertEqual(dated.count("2025-08-06"), 2)
+            hk = self.hk()
+            line = selector.pack_refs(hk, {}, [("skill", "- skill jobs · 2025-08-06", "SKILL.md")], "Heading", 1, 100)
+            self.assertEqual(line.count("2025-08-06"), 1)
+
+    def test_titles_and_leading_phrases(self):
+        self.assertEqual(selector.decision_title(self.hk().lex, "【水の数】5 Å 以内の水を残す"), "水の数")
+        self.assertEqual(lead("D11・D18 を置き換え：設計の案のとおりに改良する。細部は別に決める"), "設計の案のとおりに改良する")
+        self.assertTrue(lead("x" * 200).endswith("…"))
+
+    # --- required rules --------------------------------------------------------------------------------------
+    def test_scene_rules_come_with_the_tool_call_not_the_prompt(self):
+        self.assertNotIn("Never delete a job", self.prompt("ジョブを投げて"))
+        out = self.tool("Bash", command="qsub run.pbs", cwd=self.beta)
+        self.assertIn("Never delete a job you did not submit.", out["additionalContext"])
+        self.assertEqual(self.tool("Bash", command="qsub run2.pbs", cwd=self.beta), {})
+        self.run_hook("SessionStart", source="compact")
+        self.assertIn("Never delete a job", self.tool("Bash", command="qsub run3.pbs", cwd=self.beta)["additionalContext"])
+
+    def test_a_prompt_in_a_scenes_words_gets_the_rules_with_the_next_tool_call(self):
+        readme = os.path.join(self.beta, "README.md")
+        self.assertNotIn("Never delete a job", self.prompt("ジョブを投げて"))
+        self.assertFalse(self.run_hook("PreToolUse", tool_name="Read", tool_input={"file_path": readme}, cwd=self.beta,
+                                       agent_id="a1"))                                           # not with a subagent's call
+        self.assertIn("Never delete a job you did not submit.", self.tool("Read", file_path=readme, cwd=self.beta)["additionalContext"])
+        self.assertEqual(self.tool("Bash", command="qsub run.pbs", cwd=self.beta), {})            # once per context
+        self.prompt("ジョブの結果は？")
+        self.assertEqual(self.tool("Read", file_path=readme, cwd=self.beta), {})
+
+    def test_the_rules_given_before_a_compaction_come_again_with_the_next_tool_call(self):
+        readme = os.path.join(self.beta, "README.md")
+        self.assertIn("Never delete a job", self.tool("Bash", command="qsub run.pbs", cwd=self.beta)["additionalContext"])
+        self.run_hook("SessionStart", source="compact")
+        self.assertIn("Never delete a job you did not submit.", self.tool("Read", file_path=readme, cwd=self.beta)["additionalContext"])
+        self.assertEqual(self.tool("Bash", command="qsub run2.pbs", cwd=self.beta), {})
+        self.run_hook("SessionStart", source="startup")                                             # a new context: nothing is due
+        self.assertEqual(self.tool("Read", file_path=readme, cwd=self.beta), {})
+
+    def test_a_scene_named_in_one_line_for_lack_of_room_comes_whole_with_its_next_call(self):
+        scenes = []
+        for name, tag, cmd in (("大3", "three", r"sbatch|srun"), ("大1", "one", r"qsub"), ("大2", "two", r"qsub|sbatch|srun")):
+            rules = os.path.join(self.root, "skills", "big" + tag, "SKILL.md")
+            write(rules, "\n".join(["---", "name: big" + tag, "description: Big.", "---", "# big", "", "## 必ず守る（場面：%s）" % name]
+                                   + ["- rule-%s %d %s" % (tag, i, "x" * 160) for i in range(15)]) + "\n")
+            scenes.append({"name": name, "command": cmd, "projects": "*", "rules": rules})
+        cfg = dict(self.cfg, scenes=scenes)
+        call = lambda c: json.loads(self.run_hook("PreToolUse", cfg=cfg, tool_name="Bash", tool_input={"command": c}, cwd=self.beta)
+                                    or '{"hookSpecificOutput": {"additionalContext": ""}}')["hookSpecificOutput"]["additionalContext"]
+        first = call("qsub a.pbs")                          # 大1 whole; 大2 has no room and is named in the closing line
+        self.assertIn("rule-one 14", first)
+        self.assertNotIn("rule-two 0", first)
+        self.assertIn("大2:", first)
+        second = call("sbatch b.sh")                        # 大3 takes the room; 大2, named before, is not named again
+        self.assertIn("rule-three 14", second)
+        self.assertNotIn("rule-two 0", second)
+        self.assertNotIn("大2:", second)
+        third = call("qsub c.pbs")                          # 大2 now has the room: its rules come whole
+        self.assertIn("rule-two 14", third)
+        self.assertEqual(call("qsub d.pbs; sbatch e.sh"), "")
+
+    def test_the_words_of_a_scene_match_what_the_agent_states_for_a_tool_call(self):
+        out = self.tool("Bash", command="ls out", description="ジョブの出力を一覧する", cwd=self.beta)
+        self.assertIn("Never delete a job you did not submit.", out["additionalContext"])
+        self.assertEqual(self.tool("Bash", command="ls out", description="ジョブの出力を一覧する", cwd=self.beta), {})
+        self.assertFalse(self.run_hook("PreToolUse", tool_name="Bash", cwd=self.beta, session_id="other",
+                                       tool_input={"command": "ls out", "description": "出力を一覧する"}))
+
+    def test_a_request_to_a_subagent_is_handed_back_once_with_the_rules_it_lacks(self):
+        ask = {"subagent_type": "general-purpose", "description": "run it", "prompt": "ジョブを投げて結果を返す"}
+        out = self.tool("Agent", cwd=self.beta, **ask)
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertTrue(out["permissionDecisionReason"].startswith(self.hk().lex.layer_request))
+        self.assertIn("Never delete a job you did not submit.", out["permissionDecisionReason"])
+        self.assertEqual(self.tool("Agent", cwd=self.beta, **ask), {})                           # issued again: it goes through
+        write(os.path.join(self.root, "skills", "notes", "SKILL.md"), "# notes\n\n## 必ず守る\n- Keep the notes short.\n")
+        write(os.path.join(self.root, "scenes.tsv"), "ノート\tノート|メモ\t\t\t*\tskills/notes/SKILL.md\n", "a")
+        first = self.run_hook("PreToolUse", tool_name="Agent", tool_input=ask, cwd=self.beta, session_id="twice")
+        self.assertIn('"deny"', first)
+        again = json.loads(self.run_hook("PreToolUse", tool_name="Agent", cwd=self.beta, session_id="twice",
+                                         tool_input=dict(ask, prompt="ジョブを投げて結果をノートに書く")))["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", again)                                             # not refused a second time:
+        self.assertIn("Keep the notes short.", again["additionalContext"])                        # what else it hits comes as context
+
+        def fresh(sid, **kw):
+            return self.run_hook("PreToolUse", tool_name="Agent", tool_input=dict(ask, **kw), cwd=self.beta, session_id=sid)
+        block = out["permissionDecisionReason"].split("\n\n", 1)[1]
+        self.assertFalse(fresh("carries", prompt=block + hook.CTX_END + ask["prompt"]))          # the agent wrote them in
+        self.assertFalse(fresh("carries"))
+        self.assertFalse(fresh("other-words", prompt="README を読んで要約する"))
+        self.run_hook("PreToolUse", tool_name="Bash", tool_input={"command": "qsub run.pbs"}, cwd=self.beta,
+                      session_id="had")                                                           # a context that has the rules
+        self.assertFalse(fresh("had"))
+
+    def test_keywords_call_up_any_record(self):
+        table = os.path.join(self.work, "keywords.tsv")
+        write(table, "record\tkeywords\n# skills\nskill:jobs\t投入, batch queue, hpc\nalpha:D2\t汎関数, functional\n"
+                     "beta:D1\tfunctional\n")
+        cfg = dict(self.cfg, keywords=table)
+        self.index(cfg).refresh()
+        out = self.prompt("計算の投入の前に確認して", cfg=cfg, session_id="k1")
+        self.assertIn("skill jobs", out)
+        self.assertNotIn("alpha:D2", out)
+        self.assertEqual(self.prompt("投入はまだ？", cfg=cfg, session_id="k1"), "")                # once per context
+        self.assertEqual(self.prompt("計算の投入の前に確認して", session_id="k2"), "")            # no table, no keywords
+        self.assertNotIn("alpha:D2", self.prompt("どの汎関数にする？", cfg=cfg, session_id="k3"))  # a project not in work
+        self.prompt("alpha の続き", cfg=cfg, session_id="k4")
+        out = self.prompt("Which functional for the batch-queue run?", cfg=cfg, session_id="k4")
+        self.assertIn("alpha:D2", out)
+        self.assertIn("skill jobs", out)
+        self.assertNotIn("beta:D1", out)
+        h = self.run_hook("PreToolUse", cfg=cfg, session_id="k5", tool_name="Bash", cwd=self.work,
+                          tool_input={"command": "ls", "description": "List what the HPC queue holds"})
+        self.assertIn("skill jobs", json.loads(h)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.index(cfg).names_in("hpc の投入"), [])                                # a keyword is not a name
+        more = os.path.join(self.work, "more.tsv")                                                 # a second table
+        write(more, "beta:D1\tbasis set\n")
+        both = dict(cfg, keywords=[table, more])
+        self.index(both).refresh()
+        self.prompt("beta の続き", cfg=both, session_id="k7")
+        self.assertIn("beta:D1", self.prompt("Which basis set?", cfg=both, session_id="k7"))
+        two = dict(cfg, hook={"mode": "layers", "layers": {"keyword_hits": {"skill": 1, "*": 2}}})  # two of a record's keywords
+        self.prompt("alpha の続き", cfg=two, session_id="k6")
+        out = self.prompt("Which functional for the batch-queue run?", cfg=two, session_id="k6")
+        self.assertIn("skill jobs", out)
+        self.assertNotIn("alpha:D2", out)
+        self.assertIn("alpha:D2", self.prompt("汎関数（functional）はどれにする？", cfg=two, session_id="k6"))
+
+    # --- before a fetch and before a question ----------------------------------------------------------------
+    def test_a_failure_in_the_layered_parts_leaves_the_rules(self):
+        self.prompt("alpha の結果を見て")
+        with mock.patch.object(selector, "name_refs", side_effect=RuntimeError("x")), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            out = self.tool("Bash", command="curl -O https://example.org/x.pdf && qsub job.pbs", cwd=self.alpha)
+        self.assertIn("層の道具の hook の誤りを無視", err.getvalue())
+        self.assertIn("Never delete a job", out["additionalContext"])   # the scene's rules, by the hook as before
+
+    def test_fetch_names_what_the_shelf_has(self):
+        out = self.tool("WebSearch", query="Lee 2021 barriers umbrella sampling")
+        self.assertIn("棚・知識に既存", out["additionalContext"])
+        self.assertIn("Lee_2021_barriers", out["additionalContext"])
+        self.assertEqual(self.tool("WebSearch", query="Lee 2021 barriers pdf"), {})
+        out = self.tool("Bash", command="cd /tmp/Smith_2020_rates && curl -LO https://doi.org/10.1000/example.1")
+        self.assertIn("Smith_2020_rates", out["additionalContext"])
+        self.assertEqual(self.tool("Bash", command="curl -LO https://example.org/Lee_2021_barriers.pdf"), {})   # a path is not a number
+
+    def shelve(self, *rows):
+        """Add papers to the fixture's shelf: (record name, first author, year, title, DOI, arXiv number)."""
+        with open(os.path.join(self.root, "bookshelf", "CATALOG.tsv"), "a", encoding="utf-8") as f:
+            for name, author, year, title, doi, arxiv in rows:
+                f.write("\t".join(["methods/" + name, author, year, title, doi, arxiv, "pdf", name]) + "\n")
+                write(os.path.join(self.root, "bookshelf", "methods", name, "ABSTRACT.md"), "# %s\n" % title)
+        self.index().refresh()
+
+    def test_a_common_word_does_not_call_a_paper_up(self):
+        self.shelve(("Kromann_2016_benchmark", "Kromann J", "2016", "Towards a Barrier Height Benchmark Set", "10.1000/example.9", ""),
+                    ("Zhao_2025_enzyme", "Zhao L", "2025", "An AI-powered Platform for On-the-fly Design with MLIPs", "", "2501.00002"),
+                    ("Li_2024_stability", "Li X", "2024", "Stability of Folded Proteins", "", ""),
+                    ("Chen_2022_M3GNet", "Chen C", "2022", "M3GNet: A Universal Graph Potential", "", ""))
+        fetch = lambda **kw: self.tool("WebSearch", **kw).get("additionalContext", "")
+        self.assertEqual(fetch(query="self-contradiction detection in long documents: benchmark results"), "")
+        self.assertEqual(fetch(query="AI-powered simulations with MLIPs, on-the-fly"), "")       # ordinary words of a title
+        self.assertEqual(fetch(query="thermal stability of li ion cells"), "")                    # a short family name alone
+        self.assertEqual(self.prompt("benchmark の結果と stability を見て"), "")                  # the same names in a prompt
+        self.assertIn("Kromann_2016_benchmark", fetch(query="Kromann barrier height benchmark"))  # with the first author
+        self.assertIn("Li_2024_stability", fetch(query="protein stability, Li (2024)"))           # a short one with the year
+        self.assertIn("Chen_2022_M3GNet", fetch(query="M3GNet universal potential"))              # a proper name stands alone
+        out = self.tool("WebFetch", url="https://arxiv.org/abs/2501.00002", prompt="Give the title.")
+        self.assertIn("Zhao_2025_enzyme", out["additionalContext"])                               # a number
+
+    def test_fetch_is_silent_when_what_it_names_was_shown(self):
+        self.shelve(("Kromann_2016_benchmark", "Kromann J", "2016", "Towards a Barrier Height Benchmark Set", "", ""))
+        url = "https://arxiv.org/abs/2101.00001"
+        self.assertIn("Lee_2021_barriers", self.tool("WebFetch", url=url, prompt="Give the title.")["additionalContext"])
+        self.assertEqual(self.tool("WebFetch", url=url, prompt="Quote the barrier heights of the benchmark set."), {})
+        self.assertEqual(self.tool("WebSearch", query="Lee 2021 barriers benchmark results"), {})   # no next-best record
+        self.run_hook("SessionStart", source="compact")
+        self.assertIn("Lee_2021_barriers", self.tool("WebFetch", url=url, prompt="Give the title.")["additionalContext"])
+
+    def test_which_words_read_as_a_proper_name(self):
+        proper = RefIndex.proper
+        for w in ("MACE-POLAR-1", "MemGPT", "OMol25", "GFN2-xTB", "DL-FIND", "OpenMM", "AlphaFold-Multimer", "RK-682"):
+            self.assertTrue(proper(w), w)
+        for w in ("benchmark", "CLAUDE", "MLIPs", "WIREs", "AI-powered", "on-the-fly", "High-Efficiency", "Diels-Alder",
+                  "Phase-1", "ML/MM-based", "DFT+U"):
+            self.assertFalse(proper(w), w)
+        self.assertEqual(RefIndex.title_words("WIREs review: a force-field-native platform for PET-MAD and MLIPs"), ["PET-MAD"])
+        self.assertTrue(RefIndex.backed("Kastner_2011_umbrella", "kästner umbrella sampling review"))
+        self.assertFalse(RefIndex.backed("Li_2024_stability", "stability of li ion cells"))
+
+    def ask(self, question, options=()):
+        return self.tool("AskUserQuestion", questions=[{"question": question, "header": "h", "multiSelect": False,
+                                                        "options": [{"label": o, "description": ""} for o in options]}])
+
+    def test_a_question_the_records_cover_is_handed_back_once(self):
+        write(os.path.join(self.alpha, "DECISIONS.md"),
+              "D4 2026-01-09 · The cluster keeps the waters within 5 Å of the substrate and the catalytic residues, and the "
+              "counter ions are removed before the cluster extraction · 「水は 5 Å」\n", "a")
+        self.index().refresh()
+        self.prompt("alpha の結果を見て")
+        q = "Which waters does the cluster keep: those within 5 Å of the substrate and catalytic residues, or all waters?"
+        out = self.ask(q, ["within 5 Å (Recommended)", "all waters"])
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("alpha:D4", out["permissionDecisionReason"])
+        self.assertIn("2 回目は通過", out["permissionDecisionReason"])
+        self.assertEqual(self.ask(q, ["within 5 Å (Recommended)", "all waters"]), {})       # asked again: it goes through
+        self.assertEqual(self.ask("Which colour should the figure use for the wild type?", ["blue", "red"]), {})
+
+    def test_agent_choices_do_not_hand_back_a_question(self):
+        text = "Calibrate the interferometer using an ultraviolet reference before alignment"
+        for project in (self.alpha, self.beta):
+            write(os.path.join(project, "DECISIONS.md"), f"D10 2026-01-10 · {text} · （agent が選択）\n", "a")
+        self.index().refresh()
+        self.prompt("alpha の結果を見て")
+        question = text + "?"
+        self.assertEqual(self.ask(question), {})
+
+        write(os.path.join(self.alpha, "DECISIONS.md"), f"D11 2026-01-11 · {text} · 「その参照で校正して」\n", "a")
+        self.index().refresh()
+        out = self.ask(question)
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("alpha:D11", out["permissionDecisionReason"])
+        self.assertNotIn(":D10", out["permissionDecisionReason"])
+        self.assertEqual(self.ask(question), {})
+
+    def test_a_shared_rule_still_hands_back_a_question(self):
+        self.prompt("alpha の結果を見て")
+        out = self.ask("Never delete a job you did not submit?")
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("Never delete a job you did not submit.", out["permissionDecisionReason"])
+
+    def test_rejections_and_constraints_still_hand_back_questions(self):
+        self.prompt("alpha の結果を見て")
+        for question, record in [("Embedding search for the notes missed half of the questions?", "alpha:x:"),
+                                 ("Generate the CLI reference from --help, never by hand?", "beta:S1")]:
+            with self.subTest(question=question):
+                out = self.ask(question)
+                self.assertEqual(out.get("permissionDecision"), "deny")
+                self.assertIn(record, out["permissionDecisionReason"])
+
+    def test_a_question_is_not_answered_by_what_it_names_or_what_the_session_recorded(self):
+        text = ("The cluster keeps the waters within 5 Å of the substrate and the catalytic residues, and the counter ions "
+                "are removed before the cluster extraction")
+        write(os.path.join(self.alpha, "DECISIONS.md"), "D4 2026-01-09 · %s · 「水は 5 Å」\n" % text, "a")
+        self.index().refresh()
+        self.prompt("alpha の結果を見て")
+        self.assertEqual(self.ask("D4 says: %s. Keep it?" % text), {})                      # the question names D4 itself
+        self.tool("Bash", command="memo-cross record decide alpha 'x' 'y'")                   # the session starts to record
+        write(os.path.join(self.alpha, "DECISIONS.md"), "D5 2026-01-10 · %s, again · 「同じ」\n" % text, "a")
+        self.index().refresh()
+        out = self.ask("Which waters does the cluster keep: those within 5 Å of the substrate and catalytic residues?")
+        self.assertNotIn("alpha:D5", out.get("permissionDecisionReason", ""))
+        self.run_hook("SessionStart", source="compact")
+        self.assertIn("この session で記録した決定：alpha:D5", self.run_hook("SessionStart", source="compact"))
+
+    # --- the session's statements ------------------------------------------------------------------------------
+    def test_statements_and_answers_come_back_after_a_compaction(self):
+        self.prompt("alpha の結果を見て")
+        self.prompt("原子の構成と並び順は全候補でそろっている前提で")
+        self.prompt("<task-notification>done</task-notification>")
+        self.run_hook("PostToolUse", tool_name="AskUserQuestion", tool_input={},
+                      tool_response={"questions": [], "answers": {"水はどうしますか？": "5 Å 以内 (Recommended)"}})
+        out = self.run_hook("SessionStart", source="compact")
+        self.assertIn("project alpha の状態", out)
+        self.assertIn("compaction 前のユーザーの発言", out)
+        self.assertIn("原子の構成と並び順は全候補でそろっている前提で", out)
+        self.assertIn("質問「水はどうしますか？」への答え：5 Å 以内 (Recommended)", out)
+        self.assertNotIn("task-notification", out)
+        self.assertLess(out.index("alpha の結果を見て"), out.index("原子の構成"))            # oldest first
+
+    def test_a_dry_run_keeps_no_statement(self):
+        with mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(hook.dry_run("claude", self.cfg, "alpha の続き", self.work), 0)
+        self.assertIn("alpha", out.getvalue())
+        self.assertFalse(os.path.exists(self.cfg["state_dir"]))
+
+    def test_disabled_ledger_skips_prompt_and_answer_writes_and_compaction_reads(self):
+        self.prompt("alpha の古い発言")
+        path = ledger.path_of(self.hk().state_path({"session_id": "s1"}))
+        existing = ledger.rows(path)
+        self.assertEqual([r["text"] for r in existing], ["alpha の古い発言"])
+        cfg = dict(self.cfg, hook={"mode": "layers", "ledger": False})
+        with mock.patch.object(ledger, "add") as add, mock.patch.object(ledger, "rows") as rows:
+            self.prompt("alpha の新しい発言", cfg=cfg)
+            self.run_hook("PostToolUse", cfg=cfg, tool_name="AskUserQuestion",
+                          tool_response={"answers": {"Question?": "An answer"}})
+            out = self.run_hook("SessionStart", cfg=cfg, source="compact")
+            add.assert_not_called()
+            rows.assert_not_called()
+        self.assertIn("project alpha の状態", out)
+        self.assertNotIn("alpha の古い発言", out)
+        self.assertEqual(ledger.rows(path), existing)
+
+    def test_statements_lists_and_deletes_by_age_in_the_hook_state_directory(self):
+        state_dir = os.path.join(self.cfg["state_dir"], "hook")
+        old_path = os.path.join(state_dir, "old.ledger.jsonl")
+        boundary_path = os.path.join(state_dir, "boundary.ledger.jsonl")
+        new_path = os.path.join(state_dir, "new.ledger.jsonl")
+        now = datetime.datetime(2026, 2, 10, 12).timestamp()
+        for path, days, body in [(old_path, 35, "old"), (boundary_path, 30, "edge"), (new_path, -1, "newer")]:
+            write(path, body)
+            stamp = now - days * 86400
+            os.utime(path, (stamp, stamp))
+        keep = [os.path.join(state_dir, "old.json"), os.path.join(state_dir, "nested", "nested.ledger.jsonl"),
+                os.path.join(self.work, "elsewhere.ledger.jsonl")]
+        for path in keep:
+            write(path, "keep")
+        link = os.path.join(state_dir, "linked.ledger.jsonl")
+        os.symlink(keep[-1], link)
+        with mock.patch.object(ledger.time, "time", return_value=now):
+            self.assertEqual(self.cli("statements"), (0, "発言の控え 3 件、計 12 バイト。最古 2026-01-06、"
+                                                      "最新 2026-02-11。30 日より古いファイル 1 件。\n", ""))
+            self.assertTrue(os.path.isfile(old_path))
+            self.assertEqual(self.cli("statements", "--delete"), (0, "発言の控えを 1 件削除\n", ""))
+            self.assertFalse(os.path.exists(old_path))
+            self.assertTrue(os.path.isfile(boundary_path))
+            self.assertTrue(os.path.isfile(new_path))
+            self.assertEqual(self.cli("statements", "--older-than", "0", "--delete"),
+                             (0, "発言の控えを 2 件削除\n", ""))
+        self.assertFalse(os.path.exists(boundary_path))
+        self.assertFalse(os.path.exists(new_path))
+        self.assertTrue(os.path.islink(link))
+        for path in keep:
+            self.assertTrue(os.path.isfile(path))
+
+    def test_statements_uses_the_same_state_directory_override_as_the_hook(self):
+        cfg = dict(self.cfg, language="en", hook={"mode": "layers", "state_dir": "custom-state"})
+        self.assertEqual(self.cli("statements", cfg=cfg),
+                         (0, "0 statement files, 0 bytes total. Oldest: -. Newest: -. Older than 30 days: 0.\n", ""))
+        self.assertFalse(os.path.exists(os.path.join(self.work, "custom-state")))
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": self.work, "prompt": "statement"}
+        self.assertEqual(hook.main("claude", os.path.join(self.work, "config.json"),
+                                   stdin=io.BytesIO(json.dumps(event).encode()), stdout=io.BytesIO()), 0)
+        state_path = os.path.join(self.work, "custom-state", "s1.ledger.jsonl")
+        self.assertTrue(os.path.isfile(state_path))
+        self.assertEqual(self.cli("statements", "--older-than", "0", "--delete", cfg=cfg),
+                         (0, "Statement files deleted: 1.\n", ""))
+        self.assertFalse(os.path.exists(state_path))
+
+    def test_statements_fit_the_cap_newest_first(self):
+        path = os.path.join(self.work, "l.jsonl")
+        for i in range(10):
+            ledger.add(path, "user", "statement %d %s" % (i, "y" * 500), "2026-01-01T00:00:%02d" % i)
+        chosen, left = ledger.pick(ledger.rows(path), "", 2000)
+        self.assertEqual([r["text"][:11] for r in chosen], ["statement 7", "statement 8", "statement 9"])
+        self.assertEqual(left, 7)
+        chosen, _ = ledger.pick(ledger.rows(path), "2026-01-01T00:00:08", 1200)
+        self.assertEqual([r["text"][:11] for r in chosen], ["statement 8", "statement 9"])
+
+    # --- the index -------------------------------------------------------------------------------------------
+    def test_index_rereads_only_changed_files(self):
+        ix = self.index()
+        self.assertEqual(ix.refresh(), 0)
+        write(os.path.join(self.alpha, "DECISIONS.md"), "D4 2026-01-09 · A new decision about restraints · 「追加」\n", "a")
+        self.assertEqual(ix.refresh(), 1)
+        self.assertEqual(ix.get("alpha:D4")["date"], "2026-01-09")
+        self.assertEqual(ix.max_decision("alpha"), 4)
+        os.unlink(os.path.join(self.alpha, "DECISIONS.md"))
+        ix.refresh()
+        self.assertIsNone(ix.get("alpha:D4"))
+
+    def test_rereading_a_file_replaces_its_rows(self):
+        ix = self.index()
+        self.assertTrue(ix.open())
+        count = lambda: ix.db.execute("SELECT COUNT(*), COUNT(DISTINCT id) FROM rec").fetchone()
+        before = count()
+        self.assertEqual(before[0], before[1])
+        for path, label, _ in ix.sources():                 # every file again, twice: a catalog's papers live elsewhere
+            os.utime(path, (1, 1))
+        self.assertGreater(ix.refresh(), 3)
+        for path, label, _ in ix.sources():
+            os.utime(path, (2, 2))
+        ix.refresh()
+        self.assertEqual(count(), before)
+        self.assertEqual(ix.db.execute("SELECT COUNT(*) FROM term WHERE n NOT IN (SELECT n FROM rec)").fetchone()[0], 0)
+
+    def test_one_index_however_the_configuration_is_spelled_and_a_host_driven_tool_call_starts_the_check(self):
+        from memo_cross.index import index_path
+        link = self.work + "_link"
+        os.symlink(self.work, link)
+        self.addCleanup(os.unlink, link)
+        other = dict(self.cfg, state_dir=os.path.join(link, "state"))
+        self.assertEqual(index_path(Memory(other, "test")), index_path(Memory(self.cfg, "test")))
+        shutil.rmtree(os.path.join(self.work, "index"))
+        hk = self.hk()
+        h = {"hook_event_name": "PreToolUse", "session_id": "s9", "cwd": self.work, "tool_name": "Bash",
+             "tool_input": {"command": "ls"}}
+        st, path = hk.load(h)
+        with mock.patch.object(hk, "flush_log") as flush:
+            hk.on_tool(h, st)
+            flush.assert_not_called()                           # not while the session's lock is held
+            hk.save(st, path)
+        flush.assert_called_once()
+        self.assertTrue(hk.want_refresh)
+
+    def test_hook_without_an_index_still_prints_the_state(self):
+        shutil.rmtree(os.path.join(self.work, "index"))
+        self.assertIn("project alpha の状態", self.prompt("alpha の結果を見て mdtool も"))
+
+    # --- the command line ----------------------------------------------------------------------------------------
+    def cli(self, *args, cfg=None):
+        import contextlib
+        import io
+        from memo_cross.cli import main
+        path = os.path.join(self.work, "config.json")
+        write(path, json.dumps(cfg or self.cfg))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["--config", path, *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_recall_prints_the_state_the_rules_and_the_references(self):
+        code, out, _ = self.cli("recall", "al", "--task", "cluster radius と mdtool", "--command", "qsub run.pbs")
+        self.assertEqual(code, 0)
+        self.assertIn("project alpha の状態", out)
+        self.assertIn("Never delete a job you did not submit.", out)
+        self.assertIn("- 知識 mdtool.md", out)
+        self.assertIn("- 決定 alpha:D3", out)
+        code, out, _ = self.cli("recall", "alpha", "--task", "cluster radius", "--json")
+        self.assertEqual(json.loads(out)["project"], "alpha")                               # the records as JSON, as before
+        self.assertEqual(self.cli("recall", "nowhere")[0], 1)
+
+    def test_agent_choice_round_trips_through_the_cli_and_hook(self):
+        text = "Calibrate the interferometer using an ultraviolet reference"
+        code, out, err = self.cli("record", "decide", "alpha", text, "--by", "agent", "--topic", "計算")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"· {text} · （agent が選択）", out)
+        code, out, err = self.cli("read", "alpha:D5", "--json")
+        self.assertEqual(code, 0, err)
+        record, = json.loads(out)["records"]
+        self.assertEqual(record["by"], "agent")
+        self.assertEqual(record["text"], text + " · （agent が選択）")
+        for args in [("recall", "alpha", "--task", text), ("read", "alpha:D5"), ("decisions", "alpha"),
+                     ("history", "alpha", "D5"), ("search", "alpha:D5"), ("lines", "interferometer")]:
+            with self.subTest(command=args[0]):
+                code, out, err = self.cli(*args)
+                self.assertEqual(code, 0, err)
+                self.assertIn("［agent が選択］", out)
+        with mock.patch("sys.stdin", io.StringIO(text)):
+            code, out, err = self.cli("related", self.beta)
+        self.assertEqual(code, 0, err)
+        self.assertIn("［agent が選択］", out)
+        self.index().refresh()
+        self.prompt("alpha の結果を見て")
+        self.assertIn("- 決定 alpha:D5 ［agent が選択］ ·", self.prompt("D5 は？"))
+
+    def test_recall_adds_the_skills_and_rules_that_are_relevant_enough(self):
+        write(os.path.join(self.root, "skills", "figures", "SKILL.md"),
+              "---\nname: figures\ndescription: Drawing diagrams and figures for a report.\n---\n# figures\n")
+        self.index().refresh(force=True)
+
+        def refs(task, cfg=None):
+            return (self.cli("recall", "alpha", "--task", task, cfg=cfg)[1].split("参照", 1) + [""])[1]
+        short = refs("delete the job and submit it again, then draw a diagram for the report")
+        self.assertIn("- skill global:skill:figures", short)                 # by its name and stated purpose
+        self.assertIn("Never delete a job you did not submit.", short)       # a rule that covers a fifth of the task
+        long_task = ("先週の打ち合わせの続きで、来週の報告に向けて全体の流れを見直したい。まず前回の指摘を整理して、"
+                     "それから delete the job and submit it again, and draw a diagram of the pipeline for the report, "
+                     "最後に共同研究者へ送る文面も用意する。締切は金曜で、順番は任せる。")
+        self.assertIn("- skill global:skill:figures", refs(long_task))       # a skill is ranked whatever the length
+        self.assertNotIn("Never delete a job", refs(long_task))              # a small share of a long task: cut
+        loose = dict(self.cfg, hook={"mode": "layers", "layers": {"recall_min": 0.02}})
+        self.assertIn("Never delete a job", refs(long_task, loose))          # the cut is a setting
+        self.assertNotIn("skill", refs("来週の予定を確認する"))               # nothing fits: nothing is added
+
+    def test_recall_text_and_json_hold_the_same_records_within_their_scope(self):
+        """The text and the JSON of recall come from one selection: the store's know-how and a reviewed rule are in
+        both, and a research rule (RESEARCH.md, domain 研究) reaches alpha (研究) but not beta (ソフトウェア)."""
+        write(os.path.join(self.root, "RESEARCH.md"),
+              "\n## 計算\n- Always freeze the violet boundary atoms of every nanopore cluster model.\n", "a")
+        code, out, err = self.cli("note", "knowhow", "violet nanopore stage", "--project", "alpha",
+                                  "--body", "The violet nanopore runs need the cooled stage and a fresh boundary.")
+        tip = json.loads(out)["id"]
+        code, out, err = self.cli("note", "rule", "violet nanopore boundary check",
+                                  "--body", "Check the violet nanopore boundary before every cluster run.")
+        rule = json.loads(out)["id"]
+        self.assertEqual(self.cli("review", rule, "active")[0], 0)
+        task = "violet nanopore cluster boundary"
+
+        def both(project):
+            code, text, err = self.cli("recall", project, "--task", task)
+            self.assertEqual(code, 0, err)
+            code, out, err = self.cli("recall", project, "--task", task, "--json")
+            self.assertEqual(code, 0, err)
+            refs = json.loads(out)["references"]
+            self.assertEqual([r["line"] for r in refs], text.split("参照", 1)[1].strip().splitlines()[1:]
+                             if refs else [])
+            return text, {r["id"] for r in refs}, refs
+        text, ids, refs = both("alpha")
+        self.assertIn(tip, ids)
+        self.assertIn(rule, ids)
+        self.assertIn("Always freeze the violet boundary", text)
+        self.assertTrue(any(r.get("scope") == "domain:研究" for r in refs))
+        text, ids, refs = both("beta")
+        self.assertNotIn("Always freeze the violet boundary", text)   # a research rule is not a software project's
+        self.assertFalse(any((r.get("scope") or "").startswith("domain:") for r in refs))
+
+    def test_a_pending_decision_is_not_active(self):
+        with open(os.path.join(self.alpha, "DECISIONS.md"), "a", encoding="utf-8") as f:
+            f.write("D9 2026-01-20 · 〔保留〕 Use the violet cooled stage for every run · 「あとで」\n")
+        m = Memory(self.cfg, "test")
+        self.assertNotIn("alpha:D9", [r["id"] for r in m.search("violet cooled stage")["results"]])
+        held = [r for r in m.search("violet cooled stage", statuses=["pending"])["results"] if r["id"] == "alpha:D9"]
+        self.assertEqual([r["status"] for r in held], ["pending"])
+        ix = self.index()
+        ix.refresh()
+        self.assertEqual(ix.get("alpha:D9")["status"], "pending")
+        self.assertFalse([r for _, _, r in ix.search("violet cooled stage", kinds=("decision",)) if r["id"] == "alpha:D9"])
+        self.prompt("alpha の作業を続ける")
+        out = self.tool("AskUserQuestion", questions=[{"question": "violet cooled stage を毎回使いますか？",
+                                                       "options": [{"label": "使う"}, {"label": "使わない"}]}])
+        self.assertNotIn("alpha:D9", json.dumps(out, ensure_ascii=False))   # a pending decision answers nothing
+
+    def test_note_and_used_take_the_place_of_the_server_tools(self):
+        code, out, _ = self.cli("note", "knowhow", "tip", "--project", "beta", "--body", "use a cache")
+        rid = json.loads(out)["id"]
+        self.assertTrue(json.loads(out)["created"])
+        code, out, _ = self.cli("used", rid, "applied", "--project", "beta")
+        self.assertEqual(json.loads(out)["outcome"], "applied")
+
+    def test_a_decision_with_a_title_and_the_check_for_one_on_the_same_subject(self):
+        cfg = dict(self.cfg, record={"confirm_similar": True})
+        text = "Use the ωB97X-D functional for single points, also for the mutant"
+        code, out, err = self.cli("record", "decide", "alpha", text, "同じでいい", "--topic", "計算", cfg=cfg)
+        self.assertNotEqual(code, 0)
+        self.assertIn("同じ話題の有効な決定あり", out + err)
+        self.assertIn("D2 2026-01-06", out + err)
+        code, out, err = self.cli("record", "decide", "alpha", text, "同じでいい", "--topic", "計算", "--beside", "D2",
+                                  "--title", "一点計算の汎関数", cfg=cfg)
+        self.assertEqual(code, 0, err)
+        with open(os.path.join(self.alpha, "DECISIONS.md"), encoding="utf-8") as f:
+            self.assertIn("· 【一点計算の汎関数】Use the ωB97X-D functional", f.read())
+        self.index().refresh()
+        self.prompt("alpha の結果を見て")
+        self.assertIn("一点計算の汎関数 ·", self.prompt("D5 は？"))
+        code, _, err = self.cli("record", "decide", "alpha", "Report barriers with zero-point corrections", "入れて",
+                                "--topic", "計算", cfg=cfg)
+        self.assertEqual(code, 0, err)                                                      # nothing like it: no question
+
+    def test_the_hook_as_before_is_the_default(self):
+        cfg = {k: v for k, v in self.cfg.items() if k != "hook"}
+        out = self.run_hook("UserPromptSubmit", prompt="Alpha の結果を見て", cfg=cfg)
+        self.assertIn("の最新の track", out)
+        self.assertEqual(self.run_hook("PostToolUse", cfg=cfg, tool_name="AskUserQuestion", tool_response={}), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
