@@ -1150,7 +1150,7 @@ class Hook:
         return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n\n".join(texts)}},
                           ensure_ascii=False)
 
-    def scene_texts(self, h, st, room):
+    def scene_texts(self, h, st, room, project_cmd=None):
         """The rule texts of the scenes a tool call hits, each once per context, within room characters."""
         if not self.scenes:
             return []
@@ -1172,7 +1172,11 @@ class Hook:
         if not hits and self.trace is None:
             return []
         cwd = h.get("cwd") or (t.get("workdir") if isinstance(t.get("workdir"), str) else "")
-        names = self.in_play(cwd, cmd + " " + " ".join(paths) + " " + said, set(st.get("shown") or {}))
+        if name == "Agent":
+            project_cmd = cmd
+        elif project_cmd is None:
+            project_cmd = selector.project_command(t.get("command"))
+        names = self.in_play(cwd, project_cmd + " " + " ".join(paths) + " " + said, set(st.get("shown") or {}))
         names |= {n for p in paths for n in [self.m.project_of_path(p)] if n}
         if self.trace is not None:
             self.trace["Matched projects"].update(names)

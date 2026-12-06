@@ -7,7 +7,7 @@ import os
 import sys
 
 from .i18n import set_language, tx
-from . import __version__
+from . import CONSOLE_SCRIPT, __version__
 from .words import load_words
 from .core import DEFAULT_CONFIG, Memory, MemoryError_, expand, load_config
 from .store import REVIEW_STATES, StoreError, sha
@@ -294,7 +294,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     language = _language(argv)
     set_language(language)
-    p = argparse.ArgumentParser(prog="memo-cross", description=tx("Decisions, rules and know-how across projects, for coding agents."))
+    p = argparse.ArgumentParser(prog=CONSOLE_SCRIPT, description=tx("Decisions, rules and know-how across projects, for coding agents."))
     p.add_argument("--config", help=tx("config file (default $MEMO_CROSS_CONFIG or %s)") % DEFAULT_CONFIG)
     p.add_argument("--version", action="version", version="memo-cross " + __version__)
     sub = p.add_subparsers(dest="cmd", required=True)

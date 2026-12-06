@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from helpers import harness_copy
-from memo_cross import hook, ledger, selector
+from memo_cross import CONSOLE_SCRIPT, hook, ledger, selector
 from memo_cross.core import Memory
 from memo_cross.index import RefIndex, key, lead
 
@@ -562,6 +562,80 @@ class LayersTest(unittest.TestCase):
             self.assertEqual(json.load(f).get("work") or {}, {})                                # it does not enter beta
         self.prompt("beta の README を直して", cfg=cfg, session_id="pk2")
         self.assertNotIn("project beta ·", self.prompt("静的サイトの設定は？", cfg=cfg, session_id="pk2"))  # beta in work
+
+    def test_console_script_is_masked_in_shell_command_position(self):
+        commands = ("memo-cross search x", "/opt/bin/memo-cross record decide other 'text'",
+                    "~/.local/bin/memo-cross recall other", "cd /x && memo-cross recall other",
+                    "false || memo-cross search x", "true; memo-cross search x",
+                    "cat x | memo-cross search x", "true\nmemo-cross search x",
+                    "(memo-cross search x)", "echo $(memo-cross search x)", 'echo "$(memo-cross search x)"',
+                    'echo "$(printf "%s" x; /opt/bin/memo-cross search x)"',
+                    "env X=1 memo-cross search x", "env -u X /opt/bin/memo-cross search x",
+                    "timeout -k 5s 60s memo-cross search x", "time -p /opt/bin/memo-cross search x",
+                    "time env X=1 timeout 60s memo-cross search x",
+                    "'/opt/My Bin/memo-cross' search x", ["memo-cross", "search", "x"])
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertNotIn(CONSOLE_SCRIPT, selector.project_command(command))
+        for command in ("cat docs/memo-cross.md", "command -v memo-cross", "echo '$(memo-cross search x)'",
+                        "cat <<'EOF'\nmemo-cross search x\nEOF"):
+            with self.subTest(command=command):
+                self.assertEqual(selector.project_command(command), command)
+        self.assertTrue(selector.project_command("memo-cross recall memo-cross").endswith("recall memo-cross"))
+
+    def test_a_console_script_call_does_not_name_its_project_in_a_scene(self):
+        cfg = dict(self.cfg, projects={"alpha": {"aliases": [CONSOLE_SCRIPT]}, "beta": {"aliases": ["other"]}})
+        hk = hook.Hook(Memory(cfg, "test"), "claude", preview=True)
+        executable_path = os.path.join(self.alpha, "bin", CONSOLE_SCRIPT)
+        commands = [("memo-cross search x", False), ("/opt/bin/memo-cross record decide other 'text'", False),
+                    ("cd /x && memo-cross recall other", False), ("cat docs/memo-cross.md", False),
+                    (executable_path + " search x", False),
+                    ("cat " + executable_path, True), ("memo-cross search " + executable_path, True)]
+        for cmd, names_alpha in commands:
+            with self.subTest(command=cmd):
+                hk.trace.clear()
+                st = {}
+                h = {"tool_name": "Bash", "cwd": self.beta, "tool_input": {"command": cmd}}
+                selector.on_tool(hk, h, st)
+                self.assertEqual(hk.trace["Matched projects"], {"alpha", "beta"} if names_alpha else {"beta"})
+                if "record decide other" in cmd:
+                    self.assertEqual(set(st["rec0"]), {"beta"})
+
+    def test_a_console_script_after_a_newline_is_not_a_project_operand(self):
+        cfg = dict(self.cfg, projects={"alpha": {"aliases": [CONSOLE_SCRIPT]}})
+        hk = self.hk(cfg=cfg)
+        track = os.path.join(self.alpha, "AGENTS.md")
+        executable = os.path.join(self.alpha, "bin", CONSOLE_SCRIPT)
+        previous = "2000-01-01T00:00:00"
+        st = {"work": {track: previous}}
+        for command in (f"cd\n{executable} search x", "record decide\nmemo-cross search x"):
+            h = {"tool_name": "Bash", "cwd": self.beta, "tool_input": {"command": command}}
+            selector.on_tool(hk, h, st)
+            self.assertEqual(st["work"][track], previous)
+            self.assertNotIn("alpha", st.get("rec0", {}))
+        h["tool_input"]["command"] = f"cd {self.alpha} && memo-cross search x"
+        selector.on_tool(hk, h, st)
+        self.assertGreater(st["work"][track], previous)
+
+    def test_user_prompt_and_other_text_keep_the_console_script_alias(self):
+        cfg = dict(self.cfg, projects={"alpha": {"aliases": [CONSOLE_SCRIPT]}})
+        self.assertIn("- project alpha ·", self.prompt("memo-cross の検索を直したい", cfg=cfg, cwd=self.beta))
+        hk = self.hk(cfg=cfg)
+        track = os.path.join(self.alpha, "AGENTS.md")
+        request = {"tool_name": "Agent", "tool_input": {"prompt": "memo-cross の検索を調べて"}}
+        self.assertEqual(hk.named(hk.request_text(request)), [track])
+        with mock.patch.object(selector, "ask_hits", return_value=[]) as hits:
+            self.run_hook("PreToolUse", tool_name="AskUserQuestion", cfg=cfg, session_id="alias-ask",
+                          tool_input={"question": "memo-cross の検索はどうする？"})
+        self.assertEqual(hk.named(hits.call_args.args[-1]), [track])
+
+    def test_recall_command_does_not_use_the_executable_as_the_qualifier_of_a_decision(self):
+        cfg = dict(self.cfg, projects={"alpha": {"aliases": [CONSOLE_SCRIPT]}})
+        hk = self.hk(cfg=cfg)
+        self.assertNotIn("alpha:D2", {r["id"] for r in selector.recall_data(hk, None, command="memo-cross search D2")["references"]})
+        for kw in ({"command": "memo-cross search alpha:D2"}, {"task": "memo-cross の D2"}):
+            with self.subTest(kw=kw):
+                self.assertIn("alpha:D2", {r["id"] for r in selector.recall_data(hk, None, **kw)["references"]})
 
     # --- before a fetch and before a question ----------------------------------------------------------------
     def test_a_failure_in_the_layered_parts_leaves_the_rules(self):

@@ -18,7 +18,7 @@ import re
 import shlex
 import time
 
-from . import ledger, sources
+from . import CONSOLE_SCRIPT, ledger, sources
 from .index import ARXIV, CHANGE, DOI, LIVE, RefIndex, lead
 from .text import normalize
 from .i18n import tx
@@ -34,7 +34,7 @@ ASK_TOOLS = {"AskUserQuestion", "request_user_input"}
 FETCH_TOOLS = {"WebSearch", "WebFetch"}
 FETCH_CMD = re.compile(r"(?<![\w-])(curl|wget|paper-fetch|fetch_paper(?:\.py)?)(?![\w-])")
 SHOW_CMD = re.compile(r"(?<![\w-])(cat|head|tail|sed|less|bat|nl)(?![\w-])")
-RUNS_IN = r"(?:(?<![\w-])(?:cd|pushd)|(?<!\S)-C)\s+[\"']?%s(?![A-Za-z0-9_.-])"    # a command that changes into a directory
+RUNS_IN = r"(?:(?<![\w-])(?:cd|pushd)|(?<!\S)-C)[ \t]+[\"']?%s(?![A-Za-z0-9_.-])"    # a command that changes into a directory
 PATCH_FILE = re.compile(r"^\*\*\* (?:(?:Update|Add|Delete) File:|Move to:) ([^\r\n]+)", re.M)
 SHELL_PART = re.compile(
     r"""(?P<redirect>[0-9]*(?:<<<|<<-|<<|<>|<&|<|&>>?|>&|>\||>>?))"""
@@ -42,6 +42,11 @@ SHELL_PART = re.compile(
     r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|`[^`]*`|\\.|[^\s'"\x60\\;&|<>()])+)"""
     r"""|(?P<invalid>[^\s])"""
 )
+SHELL_QUOTE = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''')
+SUBSTITUTION = re.compile(r"\\.|(\$\()(?!\()")
+PREFIX_OPTIONS = {"env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+                  "time": {"-f", "--format", "-o", "--output"},
+                  "timeout": {"-k", "--kill-after", "-s", "--signal"}}
 INTERPRETER = re.compile(r"python(?:[23](?:\.\d+)?)?|bash|sh|zsh|perl|Rscript|node")
 INLINE_CODE = {"python": {"-c", "-m"}, "perl": {"-e", "-E"}, "node": {"-e", "-p", "--eval", "--print"},
                "Rscript": {"-e"}, "sbatch": {"--wrap"}}
@@ -56,7 +61,6 @@ VALUE_OPTIONS = {
     "python": "-W -X --check-hash-based-pycs",
     "perl": "-I -M -m",
     "node": "-r --require --import --loader --experimental-loader",
-    "timeout": "-k --kill-after -s --signal",
     "qsub": "-a -A -c -C -d -D -e -F -j -J -k -l -m -M -N -o -p -P -q -r -S -t -u -v -W",
     "sbatch": "-A -a -b -c -C -d -D -e -G -i -J -L -M -m -n -N -o -p -q -S -t -w -x "
               "--account --array --chdir --cpus-per-task --dependency --error --export --gres --gpus --job-name "
@@ -64,7 +68,7 @@ VALUE_OPTIONS = {
     "bsub": "-J -P -q -n -o -oo -e -eo -W -M -R -m -cwd -env",
 }
 FAIL_WHAT = 60                    # characters of what was tried, in a failure line
-RECORD_CMD = re.compile(r"(?<![\w-])record\s+(?:decide|reject)\s+([\w.\-]+)")
+RECORD_CMD = re.compile(r"(?<![\w-])record[ \t]+(?:decide|reject)[ \t]+([\w.\-]+)")
 ID_REF = re.compile(r"(?<![A-Za-z0-9_/.\-])([DS])(\d{1,4})(?![A-Za-z0-9_])")    # D12 and petase-path:D12
 RECOMMENDED = re.compile(r"[（(]\s*(?:recommended|推奨)\s*[）)]", re.I)
 CLAUDE_OWN = ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md")   # where these exist, Claude Code reads them, not AGENTS.md
@@ -590,7 +594,8 @@ def on_tool(hk, h, st):
         back = hand_back(hk, h, st)
         if back:
             return back
-    texts = hk.scene_texts(h, st, min(H.TOOL_MAX[hk.tool], cfg(hk, "rule_max")))
+    project_cmd = project_command(t.get("command"))
+    texts = hk.scene_texts(h, st, min(H.TOOL_MAX[hk.tool], cfg(hk, "rule_max")), project_cmd)
     if name not in FETCH_TOOLS and name != "Agent":     # past failures of the files this call writes or runs
         room = H.TOTAL[hk.tool] - 200 - sum(len(x) + 2 for x in texts)
         block = fail_block(hk, h, st, name, t, cmd, min(cfg(hk, "ref_max"), max(0, room)))
@@ -634,10 +639,10 @@ def on_tool(hk, h, st):
             at = {x for d in (h.get("cwd"), t.get("workdir"), t.get("cwd")) if d and isinstance(d, str) for x in hk.here(d)}
             for tr in list(work):
                 p = hk.by_track(tr)
-                if p and (tr in at or any(re.search(RUNS_IN % re.escape(r), cmd)
+                if p and (tr in at or any(re.search(RUNS_IN % re.escape(r), project_cmd)
                                           for r in {p["root"], os.path.realpath(p["root"])})):
                     goes_on(hk, work, tr, stamp, since)
-        m = RECORD_CMD.search(cmd) if cmd else None
+        m = RECORD_CMD.search(project_cmd) if project_cmd else None
         if m:                                               # the decisions this session records are not referred back to it
             pn = next((p["name"] for p in hk.table if p["rx"].fullmatch(m.group(1))), None)
             if pn and pn not in st.setdefault("rec0", {}):
@@ -690,19 +695,35 @@ def shell_arguments(args, cmd):
             yield None, word
 
 
+def shell_head(words):
+    """Index of the executable after shell keywords, assignments and command wrappers."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        name = os.path.basename(word)
+        if re.match(r"^[A-Za-z_]\w*=", word) or word in ("!", "command", "do", "exec", "if", "nohup",
+                                                       "then", "else", "until", "while"):
+            i += 1
+        elif name in PREFIX_OPTIONS:
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                option = words[i]
+                i += 1 + (option in PREFIX_OPTIONS[name])
+                if option == "--":
+                    break
+            if name == "timeout":
+                i += 1                                    # duration
+        else:
+            return i
+    return None
+
+
 def shell_targets(words):
     """Literal file operands of one command, classified by how the command uses them."""
-    words = iter(words)
-    for executable in words:
-        if re.match(r"^[A-Za-z_]\w*=", executable) or executable in ("!", "command", "do", "env", "exec", "if", "nohup",
-                                                                    "then", "else", "time", "until", "while"):
-            continue
-        if os.path.basename(executable) == "timeout":
-            next((value for opt, value in shell_arguments(words, "timeout") if opt is None), None)  # duration
-            continue
-        break
-    else:
+    head = shell_head(words)
+    if head is None:
         return
+    executable, words = words[head], words[head + 1:]
     cmd = os.path.basename(executable)
     if INTERPRETER.fullmatch(cmd) or cmd in ("qsub", "sbatch", "bsub"):
         family = "python" if cmd.startswith("python") else cmd
@@ -742,11 +763,10 @@ def absolute_path(path, cwd):
     return ""
 
 
-def shell_file_paths(cmd, cwd):
-    """Scan literal shell commands without expanding words or running the command."""
-    cmd = cmd.replace("\\\n", "")
-    words, here, dirs = [], [], []
-    redirect, pos = "", 0
+def shell_parts(cmd, start=0):
+    """Yield each word, separator or heredoc body with its source span and preceding redirect."""
+    here = []
+    redirect, pos = "", start
     while token := SHELL_PART.search(cmd, pos):
         pos = token.end()
         raw = token.group()
@@ -756,38 +776,96 @@ def shell_file_paths(cmd, cwd):
             redirect = raw.lstrip("0123456789")
         elif token["word"]:
             word = raw if "`" in raw else shlex.split(raw)[0]
+            if redirect in ("<<", "<<-"):
+                here.append((word, redirect))
+            yield "word", word, token.start(), pos, redirect
+            redirect = ""
+        elif token["separator"]:
+            yield "separator", raw, token.start(), pos, ""
+            if raw == "\n" and here:
+                for delimiter, operator in here:
+                    tabs = r"\t*" if operator == "<<-" else ""
+                    close = re.compile(r"^" + tabs + re.escape(delimiter) + "$", re.M).search(cmd, pos)
+                    if not close:
+                        return
+                    yield "heredoc", delimiter, pos, close.start(), operator
+                    pos = close.end() + 1
+                here.clear()
+            redirect = ""
+    yield "separator", "", len(cmd), len(cmd), ""
+
+
+def console_script_spans(cmd, start=0, substitution=False):
+    """Source spans of console script executions, including double-quoted substitutions."""
+    words, spans = [], []
+    depth = 0
+    for kind, word, first, last, redirect in shell_parts(cmd, start):
+        if kind == "word":
+            raw = cmd[first:last]
+            if "$(" in raw:
+                for quote in SHELL_QUOTE.finditer(raw):
+                    if quote[0].startswith('"'):
+                        for sub in SUBSTITUTION.finditer(quote[0]):
+                            if sub[1]:
+                                yield from console_script_spans(cmd, first + quote.start() + sub.end(), substitution=True)
+            if not redirect:
+                words.append(word)
+                spans.append((first, last))
+        elif kind == "separator":
+            head = shell_head(words)
+            if head is not None and os.path.basename(words[head]) == CONSOLE_SCRIPT:
+                yield spans[head]
+            if word == "(":
+                depth += 1
+            elif word == ")":
+                if depth == 0 and substitution:
+                    return
+                depth = max(0, depth - 1)
+            words, spans = [], []
+
+
+def project_command(command):
+    """The shell text used to match project names, with the console script's executions blanked out."""
+    cmd = shlex.join(map(str, command)) if isinstance(command, list) else command if isinstance(command, str) else ""
+    if not cmd or (CONSOLE_SCRIPT not in cmd and not any(ch in cmd for ch in ("'", '"', "\\"))):
+        return cmd
+    cmd = cmd.replace("\\\n", "")
+    masked = list(cmd)
+    for start, end in console_script_spans(cmd):
+        masked[start:end] = " " * (end - start)
+    return "".join(masked)
+
+
+def shell_file_paths(cmd, cwd):
+    """Scan literal shell commands without expanding words or running the command."""
+    cmd = cmd.replace("\\\n", "")
+    words, patch_dirs, dirs = [], [], []
+    for kind, word, first, last, redirect in shell_parts(cmd):
+        if kind == "word":
             if redirect in (">", ">>", ">|", "&>", "&>>"):
                 yield word, cwd
             elif redirect in ("<<", "<<-"):
-                patch_dir = cwd if words[:1] == ["apply_patch"] else None
-                here.append((word, redirect == "<<-", patch_dir))
+                patch_dirs.append(cwd if words[:1] == ["apply_patch"] else None)
             elif not redirect:
                 words.append(word)
-            redirect = ""
-        elif token["separator"]:
+        elif kind == "heredoc":
+            patch_dir = patch_dirs.pop(0)
+            if patch_dir is not None:
+                patch = cmd[first:last]
+                if redirect == "<<-":
+                    patch = re.sub(r"^\t+", "", patch, flags=re.M)
+                yield from ((p, patch_dir) for p in PATCH_FILE.findall(patch))
+        else:
             yield from ((p, cwd) for p in shell_targets(words))
-            if len(words) == 2 and words[0] == "cd" and raw in (";", "\n", "&&"):
+            if len(words) == 2 and words[0] == "cd" and word in (";", "\n", "&&"):
                 new = absolute_path(words[1], cwd)
                 if os.path.isdir(new):
                     cwd = new
-            if raw == "(":
+            if word == "(":
                 dirs.append(cwd)
-            elif raw == ")" and dirs:
+            elif word == ")" and dirs:
                 cwd = dirs.pop()
-            if raw == "\n" and here:
-                for delimiter, tabs, patch_dir in here:
-                    end = re.compile(r"^" + (r"\t*" if tabs else "") + re.escape(delimiter) + "$", re.M).search(cmd, pos)
-                    if not end:
-                        return
-                    if patch_dir is not None:
-                        patch = cmd[pos:end.start()]
-                        if tabs:
-                            patch = re.sub(r"^\t+", "", patch, flags=re.M)
-                        yield from ((p, patch_dir) for p in PATCH_FILE.findall(patch))
-                    pos = end.end() + 1
-                here.clear()
-            words, redirect = [], ""
-    yield from ((p, cwd) for p in shell_targets(words))
+            words = []
 
 
 def call_paths(name, t, cmd, cwd):
@@ -885,15 +963,17 @@ def recall_data(hk, project, task="", command="", path=""):
     out = {"project": p["name"] if p else None, "conflict": lex.record_conflict,
            "state": (state_text(hk, p["track"], H.TRACK_MAX, conflict=False) or "") if p else "", "scenes": [],
            "references": []}
+    project_cmd = project_command(command)
     if command or path:
         h = {"tool_name": "Bash" if command else "Read", "cwd": p["root"] if p else "",
              "tool_input": {"command": command} if command else {"file_path": path}}
-        out["scenes"] = hk.scene_texts(h, {}, H.TOOL_MAX[hk.tool])
+        out["scenes"] = hk.scene_texts(h, {}, H.TOOL_MAX[hk.tool], project_cmd)
     text = " ".join(x for x in (task, command) if x)
     if text:
         names = [p["name"]] if p else []
         kinds = ("decision", "rejection", "constraint", "knowhow", "incident")
-        named = id_refs(hk, text, [p["track"]] if p else []) + name_refs(hk, text)
+        project_text = " ".join(x for x in (task, project_cmd) if x)
+        named = id_refs(hk, project_text, [p["track"]] if p else []) + name_refs(hk, text)
         items = [(k, line) for k, line, _ in named]
         hits = ix.search(text, projects=names, kinds=kinds, limit=cfg(hk, "recall_lines")) if names else []
         hits = [x for x in hits if x[0] >= cfg(hk, "recall_min")]
