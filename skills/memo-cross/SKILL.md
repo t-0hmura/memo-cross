@@ -28,6 +28,8 @@ If `memo-cross` is missing from `PATH` and this skill came from the plugin, use 
 
 Run these from the shell before you state a past decision or the state of the work, before you ask the user something the records may answer, and before you choose a method, threshold or setting.
 
+When the user asks about the past (what was decided, what a result was, what happened before), run `memo-cross search` with the user's own words before you answer, and read the records it lists.
+
 ```bash
 memo-cross recall petase-path --task "run the IRC from each TS candidate" --command "sbatch irc_ts1.sh"
 memo-cross decisions petase-path             # the active decisions, one line each
