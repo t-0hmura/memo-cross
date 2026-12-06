@@ -781,6 +781,11 @@ class Hook:
                 self.trace_cut("plan omitted: " + path)
         return out
 
+    def new_plans(self, tracks, budget, st):
+        """The plan blocks this context has not seen yet, using the host's plan renderer."""
+        shown = set(st.get("plan_blocks", ()))
+        return [block for block in self.plans(tracks, budget) if block not in shown]
+
     def core_text(self):
         if not self.core or not os.path.isfile(self.core) or self.m._excluded(self.core):
             return ""
@@ -864,6 +869,8 @@ class Hook:
         recap, first, named = bool(ev == "SessionStart" or src), False, []
         had = {f for f in self.domain_files.values() if f in shown}
         hits, prompt, since, ss, rpm = [], "", None, st.setdefault("scenes", {}), st.setdefault("rp", {})
+        if ev == "SessionStart":
+            st.pop("plan_blocks", None)
         if recap:
             st.pop("index", None)                           # the cwd project's index is not in the new context
             st.pop("rows", None)                            # nor the map rows
@@ -947,7 +954,7 @@ class Hook:
                        sorted(items, key=lambda x: x[0] in bodies)]
         named_paths = [t for t in paths if t in named]
         reserved, room = reserve_constraints(track_items, named_paths, room, lex)
-        plans = self.plans(set(paths) | set(here) | set(shown), min(PLAN_MAX, max(0, room)))
+        plans = self.new_plans(set(paths) | set(here) | set(shown), min(PLAN_MAX, max(0, room)), st)
         room -= sum(len(b) + 2 for b in plans)
         got, room = reserve_keep(track_items, room, lex, reserved)
         # Track layout depends on the named tracks, regardless of whether they have decision files.
@@ -991,6 +998,8 @@ class Hook:
             if k not in bodies and not recap:
                 when[k] = stamp
         out.extend(plans)
+        if plans:
+            st.setdefault("plan_blocks", []).extend(plans)
         at["index:"] = len(out)
         note = self.notice(src, here)
         if note:

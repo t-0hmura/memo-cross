@@ -184,6 +184,81 @@ class LayersTest(unittest.TestCase):
         self.assertEqual(self.tool("Write", file_path=os.path.join(self.beta, "x.md")), {})
         self.assertIn(os.path.join(self.beta, "AGENTS.md"), self.state()["work"])
 
+    def test_writing_record_files_does_not_enter_or_refresh_a_project(self):
+        records = ("LOG.md", "DECISIONS.md", "ARCHIVE.md", "log/2026-12.md", "log/decisions_replaced.md")
+        for name in records:
+            with self.subTest(name=name):
+                self.assertEqual(self.tool("Write", file_path=os.path.join(self.alpha, name)), {})
+                self.assertEqual(self.state()["work"], {})
+        first = "2026-12-06T04:00:00"
+        with mock.patch.object(hook, "now", return_value=first):
+            out = self.tool("Write", file_path=os.path.join(self.alpha, "log", "notes.md"))
+        self.assertIn("project alpha の状態", out["additionalContext"])
+        with mock.patch.object(hook, "now", return_value="2026-12-06T04:02:00"):
+            self.assertEqual(self.tool("Edit", file_path=os.path.join(self.alpha, "LOG.md")), {})
+        self.assertEqual(self.state()["work"], {os.path.join(self.alpha, "AGENTS.md"): first})
+
+    def test_writing_records_uses_the_configured_directory(self):
+        records = os.path.join(self.beta, "records")
+        cfg = dict(self.cfg, records_dir=records)
+        out = self.run_hook("PreToolUse", cfg=cfg, tool_name="Write", cwd=self.beta,
+                            tool_input={"file_path": "records/alpha/DECISIONS.md"})
+        self.assertEqual(out, "")
+        self.assertEqual(self.state()["work"], {})
+        out = self.run_hook("PreToolUse", cfg=cfg, tool_name="Write",
+                            tool_input={"file_path": os.path.join(self.alpha, "LOG.md")})
+        self.assertIn("project alpha の状態", out)
+
+    def test_compacting_drops_work_only_touched_before_the_previous_boundary(self):
+        alpha, beta = (os.path.join(root, "AGENTS.md") for root in (self.alpha, self.beta))
+        path = os.path.join(self.work, "t.jsonl")
+        write(path, json.dumps({"type": "assistant", "timestamp": "2026-12-06T04:00:04Z", "message": {"content": [
+            {"type": "tool_use", "name": "Write", "input": {"file_path": os.path.join(self.alpha, "notes.md")}}]}}) + "\n")
+        with mock.patch.object(hook, "now", return_value="2026-12-06T04:00:04") as clock:
+            self.tool("Write", file_path=os.path.join(self.alpha, "notes.md"))
+            clock.return_value = "2026-12-06T04:00:06"
+            self.tool("Write", file_path=os.path.join(self.beta, "notes.md"))
+            clock.return_value = "2026-12-06T04:00:14"
+            self.run_hook("SessionStart", source="compact")
+            self.assertEqual(set(self.state()["work"]), {alpha, beta})
+            clock.return_value = "2026-12-06T04:00:19"
+            self.tool("Write", file_path=os.path.join(self.beta, "notes.md"))
+            clock.return_value = "2026-12-06T04:00:24"
+            out = self.run_hook("SessionStart", source="resume", transcript_path=path)
+            self.assertNotIn("project alpha の状態", out)
+            self.assertIn("project beta の状態", out)
+            self.assertEqual(self.state()["work"], {beta: "2026-12-06T04:00:19"})
+            clock.return_value = "2026-12-06T04:00:29"
+            self.run_hook("SessionStart", source="compact", cwd=self.beta, transcript_path=path)
+            self.assertEqual(set(self.state()["work"]), {beta})
+            clock.return_value = "2026-12-06T04:00:34"
+            self.run_hook("SessionStart", source="compact", transcript_path=path)
+            self.assertEqual(self.state()["work"], {})
+            clock.return_value = "2026-12-06T04:00:39"
+            self.run_hook("SessionStart", source="compact", transcript_path=path)
+            self.assertEqual(self.state()["work"], {})
+
+    def test_plan_blocks_come_once_per_context_and_again_when_the_stage_changes(self):
+        plan = os.path.join(self.alpha, "PLAN.md")
+        text = ("| 段 | 内容 | 合格の条件 | 承認 | 状態 | 操作 |\n|---|---|---|---|---|---|\n"
+                "| 1 | 試験 | 通る | 不要 | 未 | |\n| 2 | 本番 | 収束 | 要 | 未 | |\n")
+        write(os.path.join(self.alpha, "AGENTS.md"), "\n## 今後の作業\n- `%s`\n" % plan)
+        for mode in ("layers", "legacy"):
+            with self.subTest(mode=mode):
+                write(plan, text)
+                kw = {"cfg": dict(self.cfg, hook={"mode": mode}), "cwd": self.alpha, "session_id": mode}
+                self.assertIn("今は段 1「試験」", self.prompt("始めて", **kw))
+                for _ in range(3):
+                    self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
+                for source in ("startup", "clear", "compact", "resume"):
+                    self.assertIn("今は段 1「試験」", self.run_hook("SessionStart", source=source, **kw))
+                    self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
+                write(plan, text.replace("通る | 不要 | 未", "通る | 不要 | 済み"))
+                self.assertIn("今は段 2「本番」", self.prompt("続けて", **kw))
+                self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
+                write(plan, text)
+                self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
+
     def test_work_that_goes_on_in_a_project_keeps_it_first_after_a_compaction(self):
         names = ["p%s" % c for c in "abcdefghi"]
         with open(os.path.join(self.root, "desk", "projects.tsv"), "a", encoding="utf-8") as f:
@@ -195,7 +270,7 @@ class LayersTest(unittest.TestCase):
         clock = iter("2026-11-30T04:%02d:00" % i for i in range(60))
         with mock.patch.object(hook, "now", side_effect=lambda: next(clock)):
             for n in names:                                 # one line written in each of nine projects, pa first
-                self.tool("Edit", file_path=os.path.join(root(n), "DECISIONS.md"))
+                self.tool("Edit", file_path=os.path.join(root(n), "notes.md"))
             self.tool("Edit", file_path=os.path.join(root("pa"), "notes.md"))      # then the work goes on in pa
             first = self.state()["work"][os.path.join(root("pa"), "AGENTS.md")]
             self.tool("Bash", command="cd %s && ls runs" % root("pa"))

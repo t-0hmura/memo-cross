@@ -364,12 +364,15 @@ def on_event(hk, ev, h, st):
     src = str(h.get("source") or "")
     cwd = os.path.join(str(h.get("cwd") or "/nonexistent"), "")
     here, worker = hk.here(cwd), H.is_worker()
+    recover_work = "work" not in st
     work, shown, ss = st.setdefault("work", {}), st.setdefault("shown", {}), st.setdefault("scenes", {})
     refs = st.setdefault("refs", {})
     recap = bool(ev == "SessionStart" or src)
     budget = H.TOTAL[tool] - 200 - (len(hk.lead) + 2 if hk.lead else 0)
     states, tail, task, named = [], [], "", []
     hk.dirty = True
+    if ev == "SessionStart":
+        st.pop("plan_blocks", None)
     if recap:
         for k in ("asked", "index", "rows", "skills"):
             st.pop(k, None)
@@ -388,9 +391,13 @@ def on_event(hk, ev, h, st):
                 work[here[0]] = stamp
                 states = list(here)
         else:                                               # compact, resume
-            if not work:                                    # a session older than this hook: what its tool calls touched
+            if recover_work:                                # a session older than this hook: what its tool calls touched
                 act = H.touched(h.get("transcript_path") or "", hk.table)
                 work.update((t, act[t] or stamp) for t in act)
+            since = st.get("since")
+            if since:
+                for t in [t for t, touched in work.items() if t not in here and touched < since]:
+                    work.pop(t)
             for t in here:
                 work.setdefault(t, stamp)
             shown.clear()
@@ -446,7 +453,8 @@ def on_event(hk, ev, h, st):
         blocks.append(lex.layer_state_left % lex.hook_path_separator.join(left))
         room -= len(blocks[-1]) + 2
     blocks += tail
-    plans = hk.plans(set(work) | set(here), min(H.PLAN_MAX, max(0, room)))
+    plan_start = len(blocks)
+    plans = hk.new_plans(set(work) | set(here), min(H.PLAN_MAX, max(0, room)), st)
     blocks += plans
     room -= sum(len(b) + 2 for b in plans)
     note = hk.notice(src, here)
@@ -461,6 +469,9 @@ def on_event(hk, ev, h, st):
             blocks.append(block)
     while blocks and len("\n\n".join(lead_ + blocks)) > H.TOTAL[tool]:
         blocks.pop()
+    sent_plans = blocks[plan_start:plan_start + len(plans)]
+    if sent_plans:
+        st.setdefault("plan_blocks", []).extend(sent_plans)
     if hk.trace is not None:
         hk.trace["Matched projects"].update(hk.by_track(t)["name"] for t in list(work) + named if hk.by_track(t))
     return "\n\n".join(lead_ + blocks)
@@ -491,16 +502,27 @@ def statements(hk, h, st):
     return out
 
 
-def goes_on(hk, work, t, stamp):
+def goes_on(hk, work, t, stamp, since):
     """A later write into a project in work, or a shell call that runs in it (its working directory, or a `cd` or `-C`
     into it), moves the project's time on, so that after a compaction the project the session is working in comes
     before one it only touched earlier. A command that only names a path does not count: one `wc` over the tracks of
-    seven projects would move all seven. The newest project is moved on once a minute (the state is not written at
-    every call); any other is moved at once, so the order is exact."""
+    seven projects would move all seven. The newest project is moved on once a minute, and on the first touch after
+    a compaction. Any other is moved at once, so the order is exact."""
     cur = str(work.get(t) or "")
-    if cur[:16] < stamp[:16] or (cur < stamp and any(str(w or "") > cur for w in work.values())):
+    if cur[:16] < stamp[:16] or cur < since <= stamp or (cur < stamp and any(str(w or "") > cur for w in work.values())):
         work[t] = stamp
         hk.dirty = True
+
+
+def is_record_write(hk, path):
+    """Whether the path is a decision, log or archive file in a project's configured records directory."""
+    folder, name = os.path.split(os.path.abspath(path))
+    if os.path.basename(folder) == "log" and (name == "decisions_replaced.md" or re.fullmatch(r"[0-9]{4}-[0-9]{2}\.md", name)):
+        folder = os.path.dirname(folder)
+    elif name not in ("DECISIONS.md", "LOG.md", "ARCHIVE.md"):
+        return False
+    root = os.path.realpath(folder)
+    return any(root == os.path.realpath(p["records"]) for p in hk.table)
 
 
 def on_tool(hk, h, st):
@@ -528,6 +550,7 @@ def on_tool(hk, h, st):
     paths = [t[k] for k in ("file_path", "notebook_path", "path") if isinstance(t.get(k), str)]
     if main:
         work, shown, stamp = st.setdefault("work", {}), st.setdefault("shown", {}), H.now()
+        since = st.get("since") or ""
         for p in hk.table:                                  # the agent reads a track itself
             tp = p["track"].split("#")[0]
             if ((name == "Read" and tp in paths) or (cmd and tp in cmd and SHOW_CMD.search(cmd))) and not shown.get(p["track"]):
@@ -535,6 +558,9 @@ def on_tool(hk, h, st):
                 hk.dirty = True
         if name in WRITE_TOOLS:                             # the session starts to write in a project
             for fp in paths:
+                fp = H.expand(fp, h.get("cwd"))
+                if not fp or is_record_write(hk, fp):
+                    continue
                 pn = hk.m.project_of_path(fp)
                 p = next((x for x in hk.table if x["name"] == pn), None)
                 if not p:
@@ -543,7 +569,7 @@ def on_tool(hk, h, st):
                     st["wrote"][pn] = stamp
                     hk.dirty = True
                 if p["track"] in work:
-                    goes_on(hk, work, p["track"], stamp)
+                    goes_on(hk, work, p["track"], stamp, since)
                 else:
                     work[p["track"]] = stamp
                     hk.dirty = True
@@ -561,7 +587,7 @@ def on_tool(hk, h, st):
                 p = hk.by_track(tr)
                 if p and (tr in at or any(re.search(RUNS_IN % re.escape(r), cmd)
                                           for r in {p["root"], os.path.realpath(p["root"])})):
-                    goes_on(hk, work, tr, stamp)
+                    goes_on(hk, work, tr, stamp, since)
         m = RECORD_CMD.search(cmd) if cmd else None
         if m:                                               # the decisions this session records are not referred back to it
             pn = next((p["name"] for p in hk.table if p["rx"].fullmatch(m.group(1))), None)
