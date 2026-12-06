@@ -37,7 +37,7 @@ Search ranks a record by the share of the query's words it holds, not by its dat
 
 - A user decision has the user's words as a quotation in the last field. Older decisions with no third field also count as user decisions. Both keep their usual display and can be used to check a question before it is asked.
 - An agent's choice has `(agent's choice)` in the last field (`（agent が選択）` in Japanese). The CLI and hook mark it with `[agent's choice]` (`［agent が選択］` in Japanese). The question check skips it.
-- Reference material is everything else: knowledge files, papers, notes and shared-rule proposals that the owner has not reviewed. The hook points to a knowledge file or a paper in one line when it matches, and the agent looks the rest up on demand. The question check skips reference material.
+- Reference material is everything else: knowledge files, papers, notes and shared-rule proposals that the owner has not reviewed. The hook points to matching knowledge files and papers in one line each. A paper name in a prompt calls up a reference when the prompt contains a literature term, DOI or arXiv ID. The agent looks the rest up on demand. The question check skips reference material.
 
 Both forms of the marker can be read with either language setting. Decision records in JSON carry `by` with the value `user` or `agent`.
 

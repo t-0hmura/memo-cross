@@ -338,6 +338,33 @@ class LayersTest(unittest.TestCase):
         self.assertEqual(key("Mace polar"), key("MACE-POLAR"))
         self.assertEqual([n["label"] for _, n in self.index().names_in("arXiv:2101.00001v2 を読む")], ["Lee_2021_barriers"])
 
+    def test_prompt_literature_words_gate_paper_and_shelf_names(self):
+        names = "Lee_2021_barriers, enzymes, jobs, mdtool"
+        cfg = dict(self.cfg, hook={"mode": "layers", "layers": {"ref_max": 1400}})
+        for i, (word, show_literature) in enumerate((
+            ("", False), ("paper-fetch", False), ("論文を読む", True), ("PAPER", True),
+            ("書誌", True), ("bookshelf", True), ("本棚", True),
+        )):
+            with self.subTest(word=word):
+                out = self.prompt(f"{names} {word}", cfg=cfg, session_id=f"lit-{i}")
+                self.assertEqual("- 棚にある論文 Lee_2021_barriers" in out, show_literature)
+                self.assertEqual("- 文献の棚 enzymes" in out, show_literature)
+                self.assertIn("- skill jobs", out)
+                self.assertIn("- 知識 mdtool.md", out)
+
+    def test_prompt_bibliographic_identifiers_count_as_literature(self):
+        cfg = dict(self.cfg, hook={"mode": "layers", "layers": {"literature_words": []}})
+        doi = self.prompt("10.1000/EXAMPLE.1", cfg=cfg)
+        arxiv = self.prompt("2101.00001v2", cfg=cfg)
+        self.assertIn("- 棚にある論文 Smith_2020_rates", doi)
+        self.assertIn("- 棚にある論文 Lee_2021_barriers", arxiv)
+
+    def test_prompt_literature_words_can_be_replaced(self):
+        cfg = dict(self.cfg, hook={"mode": "layers", "layers": {"literature_words": ["publication"]}})
+        self.assertEqual(self.prompt("Lee_2021_barriers paper 論文", cfg=cfg), "")
+        out = self.prompt("Lee_2021_barriers publication", cfg=cfg)
+        self.assertIn("- 棚にある論文 Lee_2021_barriers", out)
+
     def test_a_name_inside_a_longer_name_is_left_out(self):
         write(os.path.join(self.root, "skills", "jobs-array", "SKILL.md"),
               "---\nname: jobs-array\ndescription: Array jobs.\n---\n\n# jobs-array\n")
@@ -360,7 +387,7 @@ class LayersTest(unittest.TestCase):
 
     def test_references_stay_within_the_caps(self):
         self.prompt("alpha の結果を見て")
-        out = self.prompt("mdtool, jobs, Lee_2021_barriers, Smith_2020_rates, beta, D2, D3, S1")
+        out = self.prompt("mdtool, jobs, papers Lee_2021_barriers and Smith_2020_rates, beta, D2, D3, S1")
         self.assertLessEqual(len([l for l in out.splitlines() if l.startswith("- ")]), 5)
         self.assertLessEqual(len(out), 600)
 
@@ -377,7 +404,7 @@ class LayersTest(unittest.TestCase):
             os.utime(path, (stamp, stamp))
         self.prompt("alpha")
         cfg = dict(self.cfg, hook={"mode": "layers", "layers": {"ref_max": 1400}})
-        out = self.prompt("beta と mdtool と jobs と Lee_2021_barriers と D3", cfg=cfg)
+        out = self.prompt("beta と mdtool と jobs と Lee_2021_barriers の論文と D3", cfg=cfg)
         for label in files:
             line = next((line for line in out.splitlines() if line.startswith(label)), "")
             self.assertTrue(line, out)

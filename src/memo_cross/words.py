@@ -6,6 +6,14 @@ import re
 from dataclasses import dataclass
 from types import MappingProxyType
 
+# Prompt terms shared by both language settings.
+LITERATURE_WORDS = (
+    "paper", "papers", "article", "articles", "literature", "citation", "citations", "cite", "reference",
+    "references", "doi", "arxiv", "journal", "journals", "preprint", "preprints", "shelf", "shelves",
+    "bookshelf", "bookshelves", "bibliography", "author", "authors",
+    "論文", "文献", "参考文献", "引用", "出典", "書誌", "棚", "本棚", "著者", "雑誌", "プレプリント",
+)
+
 # Each entry gives the English and Japanese forms, in that order.
 _VALUES = {
     # Project Markdown and shared headings.

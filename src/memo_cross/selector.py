@@ -18,14 +18,16 @@ import re
 import time
 
 from . import ledger, sources
-from .index import CHANGE, LIVE, RefIndex, lead
+from .index import ARXIV, CHANGE, DOI, LIVE, RefIndex, lead
 from .text import normalize
 from .i18n import tx
+from .words import LITERATURE_WORDS
 
 HANDED = 600                      # seconds a request handed back may take to come again and go through
 DEFAULTS = {"state_max": 6000, "state_entries": 2, "rule_max": 4000, "ref_lines": 5, "ref_max": 600,
             "ledger_max": 4000, "ask_work": 0.4, "ask_other": 0.55, "ask_units": 6, "ask_lines": 3, "enter_named": 2,
-            "recall_lines": 8, "recall_min": 0.2, "recall_skill_min": 0.33, "keyword_hits": 1}
+            "recall_lines": 8, "recall_min": 0.2, "recall_skill_min": 0.33, "keyword_hits": 1,
+            "literature_words": LITERATURE_WORDS}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 ASK_TOOLS = {"AskUserQuestion", "request_user_input"}
 FETCH_TOOLS = {"WebSearch", "WebFetch"}
@@ -216,7 +218,17 @@ def record_ref(hk, r):
     return lex.layer_ref % (kind, label, title, "%s:%d" % (H.show_path(r["path"]), r["line"]))
 
 
-def name_refs(hk, text, kinds=None, numbers_only=False):
+def literature_prompt(hk, text):
+    """Whether the prompt includes a literature term or a bibliographic identifier."""
+    text = normalize(text)
+    if DOI.search(text) or ARXIV.search(text):
+        return True
+    tokens = set(re.findall(r"[a-z0-9_-]+", text))
+    words = (normalize(word) for word in cfg(hk, "literature_words"))
+    return any(word and (word in tokens if word.isascii() else word in text) for word in words)
+
+
+def name_refs(hk, text, kinds=None, numbers_only=False, *, include_literature=True):
     """[(key, line, path for the modification date)] for names in the text (skills, knowledge files, papers, shelves). With
     numbers_only, a paper counts only by its DOI or arXiv number (a shell command has too many stray words and paths)."""
     from . import hook as H
@@ -224,6 +236,8 @@ def name_refs(hk, text, kinds=None, numbers_only=False):
     for _, n in index(hk).names_in(text):
         kind = "paper" if n["kind"] in ("doi", "arxiv") else n["kind"]
         if (kinds and kind not in kinds) or (numbers_only and n["kind"] not in ("doi", "arxiv")):
+            continue
+        if not include_literature and kind in ("paper", "shelf"):
             continue
         out.append((n["id"], lex.layer_ref % (getattr(lex, "layer_kind_" + kind, kind), n["label"], n["note"] or "-",
                                               H.show_path(n["path"])), n["path"]))
@@ -463,7 +477,9 @@ def on_event(hk, ev, h, st):
         room -= len(note) + 2
     if task:
         items = [project_ref(hk, t) for t in named if t not in work and hk.by_track(t)]
-        items += id_refs(hk, task, work) + name_refs(hk, task) + keyword_refs(hk, task, work)
+        items += id_refs(hk, task, work)
+        items += name_refs(hk, task, include_literature=literature_prompt(hk, task))
+        items += keyword_refs(hk, task, work)
         block = pack_refs(hk, refs, items, lex.layer_refs_head, cfg(hk, "ref_lines"), min(cfg(hk, "ref_max"), max(0, room)))
         if block:
             blocks.append(block)
