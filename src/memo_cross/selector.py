@@ -255,6 +255,12 @@ def keyword_refs(hk, text, work=()):
     names = {p["name"] for p in map(hk.by_track, work) if p}
     need = cfg(hk, "keyword_hits")
     for rid, words in ix.keywords_in(text).items():
+        if rid.startswith("project:"):                       # a project's keyword: its one-line reference, not its name
+            p = next((x for x in hk.table if x["name"] == rid[len("project:"):]), None)
+            n = need.get("project", need.get("*", 1)) if isinstance(need, dict) else need
+            if p and p["track"] not in work and len(words) >= int(n or 1):
+                out.append((len(words), "", project_ref(hk, p["track"])))
+            continue
         r = ix.get(rid)
         if not r or r["status"] not in LIVE or (r["kind"] in ("decision", "rejection", "constraint") and r["project"] not in names):
             continue

@@ -899,10 +899,16 @@ class Writer:
         if not rid or not words:
             raise WriteError(v.keywords_usage)
         self.m.refresh()
-        record = self.m.records.get(rid)
-        if record is None:
-            raise WriteError(v.keywords_unknown % rid)
-        table = self._keywords_table(record["project"], rid)
+        if rid.startswith("project:"):                       # a project's own keywords
+            project = rid[len("project:"):]
+            if project not in self.m.projects:
+                raise WriteError(v.keywords_unknown % rid)
+        else:
+            record = self.m.records.get(rid)
+            if record is None:
+                raise WriteError(v.keywords_unknown % rid)
+            project = record["project"]
+        table = self._keywords_table(project, rid)
         if not table:
             raise WriteError(v.keywords_no_table)
         added = self._write_keywords(table, rid, words)

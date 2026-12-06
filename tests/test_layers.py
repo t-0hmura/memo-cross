@@ -550,6 +550,20 @@ class LayersTest(unittest.TestCase):
         self.assertNotIn("alpha:D2", out)
         self.assertIn("alpha:D2", self.prompt("汎関数（functional）はどれにする？", cfg=two, session_id="k6"))
 
+    def test_a_project_keyword_is_a_one_line_reference_not_its_name(self):
+        table = os.path.join(self.work, "keywords.tsv")
+        write(table, "project:beta\tsitegen, 静的サイト\n")
+        cfg = dict(self.cfg, keywords=table)
+        self.index(cfg).refresh()
+        out = self.prompt("sitegen の続きをやろう", cfg=cfg, session_id="pk1")
+        self.assertIn("- project beta · docs site", out)
+        self.assertNotIn("project beta の状態", out)
+        self.assertEqual(self.hk(cfg=cfg).named("sitegen の続きをやろう"), [])                     # not a name
+        with open(self.hk(cfg=cfg).state_path({"session_id": "pk1"}), encoding="utf-8") as f:
+            self.assertEqual(json.load(f).get("work") or {}, {})                                # it does not enter beta
+        self.prompt("beta の README を直して", cfg=cfg, session_id="pk2")
+        self.assertNotIn("project beta ·", self.prompt("静的サイトの設定は？", cfg=cfg, session_id="pk2"))  # beta in work
+
     # --- before a fetch and before a question ----------------------------------------------------------------
     def test_a_failure_in_the_layered_parts_leaves_the_rules(self):
         self.prompt("alpha の結果を見て")

@@ -93,13 +93,16 @@ class AddTest(unittest.TestCase):
                 code, out, err = self.cli("record", "keywords", "shop:D99", word)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn(unknown, err)
+                self.assertEqual(self.cli("record", "keywords", "project:shop", word)[0], 0)          # a project's own
+                self.assertIn("project:shop\t%s\n" % word, table.read_text(encoding="utf-8"))
+                self.assertEqual(self.cli("record", "keywords", "project:nope", word)[0], 2)
                 cfg = json.loads(self.config.read_text(encoding="utf-8"))
                 del cfg["keywords"]
                 self.write_config(json.dumps(cfg))
                 code, out, err = self.cli("record", "keywords", "shop:D1", "another term")
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn(no_table, err)
-                self.assertEqual(table.read_text(encoding="utf-8"), f"shop:D1\tx, y, {word}\n")
+                self.assertEqual(table.read_text(encoding="utf-8"), f"shop:D1\tx, y, {word}\nproject:shop\t{word}\n")
 
     def test_the_config_keeps_its_lines_and_gains_one(self):
         other = self.home / "work" / "site"
