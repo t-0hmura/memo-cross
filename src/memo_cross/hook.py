@@ -1163,8 +1163,7 @@ class Hook:
         by_cmd = lambda s: bool(cmd and s["_cmd"] and s["_cmd"].search(cmd))
         by_path = lambda s: any(fnmatch.fnmatch(os.path.basename(p), g) or fnmatch.fnmatch(p, g) for p in paths for g in s["paths"])
         due = [] if h.get("agent_id") or not self.layers else st.get("due") or []   # the prompt's scenes, the main context's
-        said = (self.request_text(h) or t.get("description") or "") if self.layers else ""
-        said = said if isinstance(said, str) else ""        # what the agent says the call is for, or asks a subagent
+        said = self.request_text(h) if self.layers else ""
         by_said = lambda s: bool(said and s["_words"] and s["_words"].search(said))
         hits = self.uniq([s for s in self.scenes if by_cmd(s) or by_path(s) or s["name"] in due or by_said(s)])
         if due:

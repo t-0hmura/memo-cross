@@ -483,12 +483,8 @@ class LayersTest(unittest.TestCase):
         self.assertIn("rule-two 14", third)
         self.assertEqual(call("qsub d.pbs; sbatch e.sh"), "")
 
-    def test_the_words_of_a_scene_match_what_the_agent_states_for_a_tool_call(self):
-        out = self.tool("Bash", command="ls out", description="ジョブの出力を一覧する", cwd=self.beta)
-        self.assertIn("Never delete a job you did not submit.", out["additionalContext"])
+    def test_a_tool_description_does_not_match_a_scene(self):
         self.assertEqual(self.tool("Bash", command="ls out", description="ジョブの出力を一覧する", cwd=self.beta), {})
-        self.assertFalse(self.run_hook("PreToolUse", tool_name="Bash", cwd=self.beta, session_id="other",
-                                       tool_input={"command": "ls out", "description": "出力を一覧する"}))
 
     def test_a_request_to_a_subagent_is_handed_back_once_with_the_rules_it_lacks(self):
         ask = {"subagent_type": "general-purpose", "description": "run it", "prompt": "ジョブを投げて結果を返す"}
@@ -534,7 +530,10 @@ class LayersTest(unittest.TestCase):
         self.assertIn("skill jobs", out)
         self.assertNotIn("beta:D1", out)
         h = self.run_hook("PreToolUse", cfg=cfg, session_id="k5", tool_name="Bash", cwd=self.work,
-                          tool_input={"command": "ls", "description": "List what the HPC queue holds"})
+                          tool_input={"command": "ls", "description": "ジョブ: List what the HPC queue holds"})
+        self.assertEqual(h, "")
+        h = self.run_hook("PreToolUse", cfg=cfg, session_id="k5", tool_name="Agent", cwd=self.work,
+                          tool_input={"description": "Check the queue", "prompt": "List what the HPC queue holds"})
         self.assertIn("skill jobs", json.loads(h)["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.index(cfg).names_in("hpc の投入"), [])                                # a keyword is not a name
         more = os.path.join(self.work, "more.tsv")                                                 # a second table

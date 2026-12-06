@@ -15,6 +15,7 @@ An ordinary prompt gets nothing. A project that is only named is a one-line refe
 import json
 import os
 import re
+import shlex
 import time
 
 from . import ledger, sources
@@ -34,8 +35,34 @@ FETCH_TOOLS = {"WebSearch", "WebFetch"}
 FETCH_CMD = re.compile(r"(?<![\w-])(curl|wget|paper-fetch|fetch_paper(?:\.py)?)(?![\w-])")
 SHOW_CMD = re.compile(r"(?<![\w-])(cat|head|tail|sed|less|bat|nl)(?![\w-])")
 RUNS_IN = r"(?:(?<![\w-])(?:cd|pushd)|(?<!\S)-C)\s+[\"']?%s(?![A-Za-z0-9_.-])"    # a command that changes into a directory
-PATCH_FILE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$", re.M)   # a file an apply_patch writes
-CMD_WORD = re.compile(r"[^\s'\"`|;&<>()=,]+")
+PATCH_FILE = re.compile(r"^\*\*\* (?:(?:Update|Add|Delete) File:|Move to:) ([^\r\n]+)", re.M)
+SHELL_PART = re.compile(
+    r"""(?P<redirect>[0-9]*(?:<<<|<<-|<<|<>|<&|<|&>>?|>&|>\||>>?))"""
+    r"""|(?P<separator>&&|\|\||[\n();|&])|\#[^\n]*"""
+    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|`[^`]*`|\\.|[^\s'"\x60\\;&|<>()])+)"""
+    r"""|(?P<invalid>[^\s])"""
+)
+INTERPRETER = re.compile(r"python(?:[23](?:\.\d+)?)?|bash|sh|zsh|perl|Rscript|node")
+INLINE_CODE = {"python": {"-c", "-m"}, "perl": {"-e", "-E"}, "node": {"-e", "-p", "--eval", "--print"},
+               "Rscript": {"-e"}, "sbatch": {"--wrap"}}
+VALUE_OPTIONS = {
+    "cp": "-t --target-directory -S --suffix",
+    "mv": "-t --target-directory -S --suffix",
+    "ln": "-t --target-directory -S --suffix",
+    "install": "-t --target-directory -S --suffix -m --mode -o --owner -g --group --strip-program",
+    "truncate": "-s --size -r --reference",
+    "touch": "-d --date -r --reference -t",
+    "sed": "-e --expression -f --file -l --line-length",
+    "python": "-W -X --check-hash-based-pycs",
+    "perl": "-I -M -m",
+    "node": "-r --require --import --loader --experimental-loader",
+    "timeout": "-k --kill-after -s --signal",
+    "qsub": "-a -A -c -C -d -D -e -F -j -J -k -l -m -M -N -o -p -P -q -r -S -t -u -v -W",
+    "sbatch": "-A -a -b -c -C -d -D -e -G -i -J -L -M -m -n -N -o -p -q -S -t -w -x "
+              "--account --array --chdir --cpus-per-task --dependency --error --export --gres --gpus --job-name "
+              "--mem --mem-per-cpu --nodes --ntasks --ntasks-per-node --output --partition --qos --time",
+    "bsub": "-J -P -q -n -o -oo -e -eo -W -M -R -m -cwd -env",
+}
 FAIL_WHAT = 60                    # characters of what was tried, in a failure line
 RECORD_CMD = re.compile(r"(?<![\w-])record\s+(?:decide|reject)\s+([\w.\-]+)")
 ID_REF = re.compile(r"(?<![A-Za-z0-9_/.\-])([DS])(\d{1,4})(?![A-Za-z0-9_])")    # D12 and petase-path:D12
@@ -630,8 +657,8 @@ def on_tool(hk, h, st):
                           min(cfg(hk, "ref_max"), max(0, room)))
         if block:
             texts.append(block)
-    said = hk.request_text(h) or (t.get("description") if isinstance(t.get("description"), str) else "")
-    if said:                                                # what the agent says the call is for, or asks a subagent
+    said = hk.request_text(h)
+    if said:
         sub = st.setdefault("agents", {}).setdefault(str(h["agent_id"]), {}) if h.get("agent_id") else st
         room = H.TOTAL[hk.tool] - 200 - sum(len(x) + 2 for x in texts)
         block = pack_refs(hk, sub.setdefault("refs", {}), keyword_refs(hk, said, st.get("work") or {}), lex.layer_refs_head,
@@ -644,24 +671,150 @@ def on_tool(hk, h, st):
                       ensure_ascii=False)
 
 
+def shell_arguments(args, cmd):
+    """Yield (option, argument) pairs. A positional argument has no option."""
+    takes_value = set(VALUE_OPTIONS.get(cmd, "").split())
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            yield from ((None, arg) for arg in words)
+        elif word.startswith("-") and word != "-":
+            opt, sep, val = word.partition("=")
+            if opt in takes_value:
+                yield opt, val if sep else next(words, "")
+            elif not opt.startswith("--") and opt[:2] in takes_value:
+                yield opt[:2], word[2:]
+            else:
+                yield opt, None
+        else:
+            yield None, word
+
+
+def shell_targets(words):
+    """Literal file operands of one command, classified by how the command uses them."""
+    words = iter(words)
+    for executable in words:
+        if re.match(r"^[A-Za-z_]\w*=", executable) or executable in ("!", "command", "do", "env", "exec", "if", "nohup",
+                                                                    "then", "else", "time", "until", "while"):
+            continue
+        if os.path.basename(executable) == "timeout":
+            next((value for opt, value in shell_arguments(words, "timeout") if opt is None), None)  # duration
+            continue
+        break
+    else:
+        return
+    cmd = os.path.basename(executable)
+    if INTERPRETER.fullmatch(cmd) or cmd in ("qsub", "sbatch", "bsub"):
+        family = "python" if cmd.startswith("python") else cmd
+        inline = INLINE_CODE.get(family, ())
+        for opt, value in shell_arguments(words, family):
+            if opt and (any(opt == flag or len(flag) == 2 and opt.startswith(flag) for flag in inline)
+                        or cmd in ("bash", "sh", "zsh") and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", opt)):
+                break
+            if opt is None:
+                if value != "-":
+                    yield value
+                break
+    elif cmd in ("mv", "cp", "ln", "install", "sed", "tee", "rm", "truncate", "touch"):
+        args = list(shell_arguments(words, cmd))
+        options = {opt for opt, _ in args if opt}
+        files = [value for opt, value in args if opt is None]
+        if cmd in ("mv", "cp", "ln", "install"):
+            if options & {"-t", "--target-directory"} or cmd == "install" and options & {"-d", "--directory"}:
+                return
+            if len(files) >= 2:
+                yield files[-1]
+            elif cmd == "ln" and files:
+                yield os.path.basename(files[0])
+        elif cmd == "sed":
+            if any(opt == "--in-place" or re.match(r"^-[Enrsuz]*i", opt) for opt in options):
+                yield from (files if options & {"-e", "--expression", "-f", "--file"} else files[1:])
+        else:
+            yield from files
+    elif "/" in executable:
+        yield executable
+
+
+def absolute_path(path, cwd):
+    path = os.path.expanduser(path)
+    if path and (cwd or os.path.isabs(path)):
+        return os.path.normpath(os.path.join(cwd, path))
+    return ""
+
+
+def shell_file_paths(cmd, cwd):
+    """Scan literal shell commands without expanding words or running the command."""
+    cmd = cmd.replace("\\\n", "")
+    words, here, dirs = [], [], []
+    redirect, pos = "", 0
+    while token := SHELL_PART.search(cmd, pos):
+        pos = token.end()
+        raw = token.group()
+        if token["invalid"]:
+            return
+        if token["redirect"]:
+            redirect = raw.lstrip("0123456789")
+        elif token["word"]:
+            word = raw if "`" in raw else shlex.split(raw)[0]
+            if redirect in (">", ">>", ">|", "&>", "&>>"):
+                yield word, cwd
+            elif redirect in ("<<", "<<-"):
+                patch_dir = cwd if words[:1] == ["apply_patch"] else None
+                here.append((word, redirect == "<<-", patch_dir))
+            elif not redirect:
+                words.append(word)
+            redirect = ""
+        elif token["separator"]:
+            yield from ((p, cwd) for p in shell_targets(words))
+            if len(words) == 2 and words[0] == "cd" and raw in (";", "\n", "&&"):
+                new = absolute_path(words[1], cwd)
+                if os.path.isdir(new):
+                    cwd = new
+            if raw == "(":
+                dirs.append(cwd)
+            elif raw == ")" and dirs:
+                cwd = dirs.pop()
+            if raw == "\n" and here:
+                for delimiter, tabs, patch_dir in here:
+                    end = re.compile(r"^" + (r"\t*" if tabs else "") + re.escape(delimiter) + "$", re.M).search(cmd, pos)
+                    if not end:
+                        return
+                    if patch_dir is not None:
+                        patch = cmd[pos:end.start()]
+                        if tabs:
+                            patch = re.sub(r"^\t+", "", patch, flags=re.M)
+                        yield from ((p, patch_dir) for p in PATCH_FILE.findall(patch))
+                    pos = end.end() + 1
+                here.clear()
+            words, redirect = [], ""
+    yield from ((p, cwd) for p in shell_targets(words))
+
+
 def call_paths(name, t, cmd, cwd):
-    """The absolute paths of the files a tool call writes, or that a shell command or a patch names (relative ones
-    from the call's working directory)."""
-    names = [t[k] for k in ("file_path", "notebook_path") if isinstance(t.get(k), str)] if name in WRITE_TOOLS else []
-    patch = " ".join(x for x in t.values() if isinstance(x, str) and "*** " in x)
-    names += PATCH_FILE.findall(patch)
-    if cmd:
-        names += [w for w in CMD_WORD.findall(cmd)[:200] if not w.startswith("-") and ("/" in w or re.search(r"\.\w{1,8}$", w))]
+    """The absolute paths of the files a tool call writes or runs."""
+    if name in WRITE_TOOLS:
+        paths = ((t[k], cwd) for k in ("file_path", "notebook_path") if isinstance(t.get(k), str))
+    elif name == "apply_patch":
+        patch = next((t[k] for k in ("patch", "command", "input") if isinstance(t.get(k), str)), "")
+        paths = ((p, cwd) for p in PATCH_FILE.findall(patch))
+    elif cmd:
+        argv = t.get("command")
+        shell = shlex.join(map(str, argv)) if isinstance(argv, list) else cmd
+        paths = ((p, base) for p, base in shell_file_paths(shell, cwd) if "$" not in p and "`" not in p)
+    else:
+        return []
     out = []
-    for p in names[:40]:
-        p = os.path.expanduser(p.strip())
-        if not os.path.isabs(p):
-            if not cwd:
-                continue
-            p = os.path.join(cwd, p)
-        p = os.path.normpath(p)
-        if p not in out:
-            out.append(p)
+    for path, base in paths:
+        if not path or path.endswith("/"):
+            continue
+        p = absolute_path(path, base)
+        if not p or p in out or p.startswith(("/dev/", "/proc/")):
+            continue
+        if os.path.isdir(p) or os.path.realpath(p).startswith(("/dev/", "/proc/")):
+            continue
+        out.append(p)
+        if len(out) == 40:
+            break
     return out
 
 
@@ -669,7 +822,9 @@ def fail_block(hk, h, st, name, t, cmd, room):
     """One line per file of this call with failed or partial attempts or incidents on record, once per context."""
     from . import hook as H
     lex = hk.lex
-    cwd = h.get("cwd") or (t.get("workdir") if isinstance(t.get("workdir"), str) else "")
+    cwd = t.get("workdir") if isinstance(t.get("workdir"), str) and t["workdir"] else h.get("cwd") or ""
+    if name == "apply_patch" and isinstance(h.get("tool_input"), str):
+        t = {"patch": h["tool_input"]}
     paths = call_paths(name, t, cmd, cwd)
     if not paths:
         return ""

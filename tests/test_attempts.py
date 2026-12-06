@@ -109,7 +109,81 @@ class AttemptsTest(unittest.TestCase):
         self.assertNotIn(self.script, self.tool("Write", file_path=self.script, content="x"))   # once per context
         self.assertIn(self.script, self.tool("Edit", agent="a1", file_path=self.script))       # a subagent's own
         self.assertIn(self.script, self.tool("Bash", session="s2", command="qsub run_irc.sh",
-                                             cwd=os.path.dirname(self.script)))                # a command names it
+                                             cwd=os.path.dirname(self.script)))                # a command runs it
+
+    def test_the_hook_checks_written_files_and_executed_scripts(self):
+        write(os.path.join(self.alpha, "LOG.md"), "\n## 2026-01-12 incident：IRC が回らなかった\n"
+              "- 問題：20261101_trial/run_irc.sh の walltime が短かった。\n", "a")
+        self.index()
+        cwd = os.path.dirname(self.script)
+        line = "- " + self.script + "：incident 1"
+        commands = ("grep -n x run_irc.sh", "ls -l run_irc.sh", "tail run_irc.sh", "cat run_irc.sh",
+                    "sed -n '1p' run_irc.sh", "git log -- run_irc.sh", "cat <run_irc.sh",
+                    "cp run_irc.sh other.sh", "mv run_irc.sh other.sh", "ln -s run_irc.sh other.sh",
+                    "install run_irc.sh other.sh", "touch -r run_irc.sh other.sh", "python -c 'pass' run_irc.sh",
+                    "sh -lc 'exit' run_irc.sh", "sed -i -f run_irc.sh other.sh", "echo '>' run_irc.sh",
+                    "cat <<'END'\nrm run_irc.sh\nEND")
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertNotIn(line, self.tool("Bash", cwd=cwd, command=command))
+        commands = ("> run_irc.sh", "echo x>>run_irc.sh", "printf x | tee -a run_irc.sh",
+                    "sed -i '1d' run_irc.sh", "sed -ni -e '1p' run_irc.sh", "rm -- run_irc.sh",
+                    "mv from.sh run_irc.sh", "cp -d from.sh run_irc.sh", "ln -s from.sh run_irc.sh",
+                    "install -m 755 from.sh run_irc.sh", "truncate -s 0 run_irc.sh", "touch run_irc.sh",
+                    "python run_irc.sh", "python3 -B run_irc.sh", "python3 -X dev run_irc.sh",
+                    "bash run_irc.sh", "sh run_irc.sh", "zsh run_irc.sh", "perl run_irc.sh",
+                    "Rscript run_irc.sh", "node run_irc.sh", "./run_irc.sh",
+                    "qsub -N test -o report.log run_irc.sh", "sbatch --time 01:00:00 run_irc.sh",
+                    "bsub -q batch run_irc.sh", "timeout -k 1s 5s ./run_irc.sh", self.script,
+                    "cat <<'END'\nAn unmatched ' in the body\nEND\nprintf '' > run_irc.sh",
+                    "apply_patch <<'PATCH'\n*** Begin Patch\n*** Delete File: run_irc.sh\n*** End Patch\nPATCH")
+        for i, command in enumerate(commands):
+            with self.subTest(command=command):
+                self.assertIn(line, self.tool("Bash", session="run-%d" % i, cwd=cwd, command=command))
+        self.assertIn(line, self.tool("Bash", cwd=self.alpha, command="cd 20261101_trial && ./run_irc.sh"))
+
+    def test_paths_are_taken_from_write_inputs_and_patches(self):
+        self.attempt(self.script, "failed before", "failed")
+        self.index()
+        cwd = os.path.dirname(self.script)
+        delete = "*** Begin Patch\n*** Delete File: run_irc.sh\n*** End Patch"
+        move = "*** Begin Patch\n*** Update File: old.sh\n*** Move to: run_irc.sh\n*** End Patch"
+        calls = (("Write", {"file_path": self.script}), ("Edit", {"file_path": self.script}),
+                 ("MultiEdit", {"file_path": self.script}), ("NotebookEdit", {"notebook_path": self.script}),
+                 ("apply_patch", {"patch": delete}), ("apply_patch", {"input": move}))
+        for i, (name, data) in enumerate(calls):
+            with self.subTest(name=name, data=data):
+                self.assertIn("- " + self.script + "：失敗 1",
+                              self.tool(name, session="write-%d" % i, cwd=cwd, **data))
+        event = {"hook_event_name": "PreToolUse", "session_id": "raw-patch", "cwd": cwd,
+                 "tool_name": "apply_patch", "tool_input": delete}
+        self.assertIn("- " + self.script + "：失敗 1", hook.Hook(self.memory(), "codex").run(event))
+        self.assertNotIn("過去の失敗", self.tool("Read", cwd=cwd, file_path=self.script,
+                                               description="*** Delete File: run_irc.sh"))
+
+    def test_directories_and_device_paths_do_not_get_failure_lines(self):
+        directory = os.path.dirname(self.script)
+        log = os.path.join(self.alpha, "LOG.md")
+        missing = os.path.join(directory, "missing")
+        self.attempt(missing, "failed before", "failed")
+        write(log, "\n## 2026-01-12 incident：these paths have records\n"
+              "- 問題：%s /dev/null /proc/self/status\n" % directory, "a")
+        ix = self.index()
+        for path in (directory, "/dev/null", "/proc/self/status"):
+            with self.subTest(path=path):
+                self.assertTrue(ix.failures(path))
+                self.assertNotIn("過去の失敗", self.tool("Bash", command="> " + path))
+        self.assertTrue(ix.failures(missing))
+        self.assertNotIn("過去の失敗", self.tool("Bash", command="touch " + missing + "/"))
+
+    def test_shell_paths_keep_quoted_spaces_and_use_the_tool_workdir(self):
+        script = os.path.join(os.path.dirname(self.script), "run test.py")
+        self.attempt(script, "failed before", "failed")
+        self.index()
+        for command in ('python "run test.py"', ["python", "run test.py"]):
+            with self.subTest(command=command):
+                self.assertIn("- " + script + "：失敗 1", self.tool("Bash", session=str(command),
+                              command=command, workdir=os.path.dirname(script)))
 
     def test_a_file_with_only_worked_attempts_gets_no_warning(self):
         self.attempt(self.script, "初期構造を IRC の端にした", "worked")
