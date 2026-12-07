@@ -225,7 +225,7 @@ class LayersTest(unittest.TestCase):
             self.tool("Write", file_path=os.path.join(self.beta, "notes.md"))
             clock.return_value = "2026-12-06T04:00:24"
             out = self.run_hook("SessionStart", source="resume", transcript_path=path)   # a resume keeps the context:
-            self.assertIn("project beta の状態", out)                                    # no boundary, nothing leaves
+            self.assertNotIn("の状態", out)                                               # no boundary, nothing leaves
             self.assertEqual(self.state()["work"], {alpha: "2026-12-06T04:00:04", beta: "2026-12-06T04:00:19"})
             self.assertEqual(self.state()["since"], "2026-12-06T04:00:14")
             clock.return_value = "2026-12-06T04:00:29"
@@ -238,6 +238,29 @@ class LayersTest(unittest.TestCase):
             clock.return_value = "2026-12-06T04:00:39"
             self.run_hook("SessionStart", source="compact", transcript_path=path)
             self.assertEqual(self.state()["work"], {})
+
+    def test_a_resume_gives_again_only_a_changed_track(self):
+        readme = os.path.join(self.beta, "README.md")
+        self.assertIn("project alpha の状態", self.prompt("alpha の結果を見て"))
+        self.prompt("原子の構成と並び順は全候補でそろっている前提で")
+        self.assertIn("Never delete a job", self.tool("Bash", command="qsub run.pbs", cwd=self.beta)["additionalContext"])
+        out = self.run_hook("SessionStart", source="resume")
+        self.assertNotIn("project alpha の状態", out)
+        self.assertNotIn("compaction 前のユーザーの発言", out)
+        self.assertEqual(self.tool("Read", file_path=readme, cwd=self.beta), {})               # the rules are in the context
+        with open(os.path.join(self.alpha, "AGENTS.md"), "a", encoding="utf-8") as f:
+            f.write("- 2026-12-07：a new status entry.\n")
+        self.assertIn("project alpha の状態", self.run_hook("SessionStart", source="resume"))
+        self.assertNotIn("project alpha の状態", self.run_hook("SessionStart", source="resume"))
+        out = self.run_hook("SessionStart", source="compact")                                  # a compaction still gives all
+        self.assertIn("project alpha の状態", out)
+        self.assertIn("compaction 前のユーザーの発言", out)
+
+    def test_a_resume_without_a_hook_state_gives_what_the_tools_touched(self):
+        path = os.path.join(self.work, "t.jsonl")
+        write(path, json.dumps({"type": "assistant", "timestamp": "2026-12-06T04:00:04Z", "message": {"content": [
+            {"type": "tool_use", "name": "Write", "input": {"file_path": os.path.join(self.alpha, "notes.md")}}]}}) + "\n")
+        self.assertIn("project alpha の状態", self.run_hook("SessionStart", source="resume", transcript_path=path))
 
     def test_a_compaction_right_after_a_resume_keeps_the_project_of_the_context(self):
         alpha = os.path.join(self.alpha, "AGENTS.md")
@@ -265,8 +288,11 @@ class LayersTest(unittest.TestCase):
                 self.assertIn("今は段 1「試験」", self.prompt("始めて", **kw))
                 for _ in range(3):
                     self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
-                for source in ("startup", "clear", "compact", "resume"):
+                for source in ("startup", "clear", "compact"):
                     self.assertIn("今は段 1「試験」", self.run_hook("SessionStart", source=source, **kw))
+                    self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
+                if mode == "layers":                        # a resume brings the context back: the list is in it
+                    self.assertNotIn("段の一覧", self.run_hook("SessionStart", source="resume", **kw))
                     self.assertNotIn("段の一覧", self.prompt("続けて", **kw))
                 write(plan, text.replace("通る | 不要 | 未", "通る | 不要 | 済み"))
                 self.assertIn("今は段 2「本番」", self.prompt("続けて", **kw))

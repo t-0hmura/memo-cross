@@ -3,7 +3,7 @@
 Four layers, each with its own moment and form (the caps are defaults; `hook.layers` in the configuration changes them):
 
 - state: the project in work (purpose, constraints, open work, the newest status entries). Printed when the session
-  enters a project, after a compaction or a resume, and on the recall words. Body text, 6,000 characters.
+  enters a project, after a compaction (after a resume only if the track changed), and on the recall words. Body text, 6,000 characters.
 - required rules: the rules of a scene, verbatim, right before the tool call that hits the scene, once per context.
 - references: decisions, knowledge files, shelf papers, skills and other projects, one line each (kind, name, title,
   path). Printed when a prompt or a tool input names one, and before a question. Five lines, 600 characters.
@@ -418,13 +418,19 @@ def on_event(hk, ev, h, st):
     recover_work = "work" not in st
     work, shown, ss = st.setdefault("work", {}), st.setdefault("shown", {}), st.setdefault("scenes", {})
     refs = st.setdefault("refs", {})
-    recap = bool(ev == "SessionStart" or src)
+    resumed = src == "resume" and not recover_work          # the client brings the context back as it was
+    recap = bool(ev == "SessionStart" or src) and not resumed
     budget = H.TOTAL[tool] - 200 - (len(hk.lead) + 2 if hk.lead else 0)
     states, tail, task, named = [], [], "", []
     hk.dirty = True
-    if ev == "SessionStart":
+    if ev == "SessionStart" and not resumed:
         st.pop("plan_blocks", None)
-    if recap:
+    if resumed:                                             # only the tracks whose file changed since they were shown
+        for t in here:
+            work.setdefault(t, stamp)
+        states = sorted((t for t in work if hk.by_track(t) and t in shown and shown[t] != H.fsig(t)),
+                        key=lambda t: work[t], reverse=True)
+    elif recap:
         for k in ("asked", "index", "rows", "skills"):
             st.pop(k, None)
         refs.clear()

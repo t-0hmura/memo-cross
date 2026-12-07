@@ -13,7 +13,7 @@ Each block starts with `memo-cross:` and comes from the records. None of it is s
 
 | Block | When it appears | What to do |
 |---|---|---|
-| State of the project in work | When the session enters a project, after a compaction or a resume, and when the user asks what was decided before | Follow the constraints. The purpose, the open work and the newest status entries tell you where the work stands. The rest of the track is in the file. |
+| State of the project in work | When the session enters a project, after a compaction, after a resume if the track changed, and when the user asks what was decided before | Follow the constraints. The purpose, the open work and the newest status entries tell you where the work stands. The rest of the track is in the file. |
 | Rules for a scene | Right before the tool call that the rules apply to, once per conversation | Follow them in this call and in later calls of the same kind. |
 | References | When a prompt or a tool input names another project, a paper on the shelf, a knowledge file, a skill or a decision number | Each line is a pointer. Read the file at the given path before you rely on the record. |
 | Past failures of a file | Right before a call writes or runs a file with failed or partial attempts or incidents on record, once per conversation | Read them with `memo-cross precheck FILE` before you try the same fix again. |
