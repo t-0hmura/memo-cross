@@ -446,7 +446,7 @@ def on_event(hk, ev, h, st):
                 act = H.touched(h.get("transcript_path") or "", hk.table)
                 work.update((t, act[t] or stamp) for t in act)
             since = st.get("since")
-            if since:
+            if since and src == "compact":                  # a resume keeps the context: it is no boundary
                 for t in [t for t, touched in work.items() if t not in here and touched < since]:
                     work.pop(t)
             for t in here:
@@ -455,7 +455,8 @@ def on_event(hk, ev, h, st):
             states = sorted((t for t in work if hk.by_track(t)), key=lambda t: work[t], reverse=True)
             if not worker:
                 tail += statements(hk, h, st)
-            st["since"] = stamp
+            if src == "compact":
+                st["since"] = stamp
     else:
         prompt = str(h.get("prompt") or "")
         prompt = "" if H.NOTE.match(prompt) else prompt

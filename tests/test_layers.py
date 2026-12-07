@@ -224,12 +224,13 @@ class LayersTest(unittest.TestCase):
             clock.return_value = "2026-12-06T04:00:19"
             self.tool("Write", file_path=os.path.join(self.beta, "notes.md"))
             clock.return_value = "2026-12-06T04:00:24"
-            out = self.run_hook("SessionStart", source="resume", transcript_path=path)
-            self.assertNotIn("project alpha の状態", out)
-            self.assertIn("project beta の状態", out)
-            self.assertEqual(self.state()["work"], {beta: "2026-12-06T04:00:19"})
+            out = self.run_hook("SessionStart", source="resume", transcript_path=path)   # a resume keeps the context:
+            self.assertIn("project beta の状態", out)                                    # no boundary, nothing leaves
+            self.assertEqual(self.state()["work"], {alpha: "2026-12-06T04:00:04", beta: "2026-12-06T04:00:19"})
+            self.assertEqual(self.state()["since"], "2026-12-06T04:00:14")
             clock.return_value = "2026-12-06T04:00:29"
-            self.run_hook("SessionStart", source="compact", cwd=self.beta, transcript_path=path)
+            out = self.run_hook("SessionStart", source="compact", cwd=self.beta, transcript_path=path)
+            self.assertNotIn("project alpha の状態", out)
             self.assertEqual(set(self.state()["work"]), {beta})
             clock.return_value = "2026-12-06T04:00:34"
             self.run_hook("SessionStart", source="compact", transcript_path=path)
@@ -237,6 +238,20 @@ class LayersTest(unittest.TestCase):
             clock.return_value = "2026-12-06T04:00:39"
             self.run_hook("SessionStart", source="compact", transcript_path=path)
             self.assertEqual(self.state()["work"], {})
+
+    def test_a_compaction_right_after_a_resume_keeps_the_project_of_the_context(self):
+        alpha = os.path.join(self.alpha, "AGENTS.md")
+        with mock.patch.object(hook, "now", return_value="2026-12-07T03:00:00") as clock:
+            self.prompt("始めて")
+            clock.return_value = "2026-12-07T03:01:00"
+            self.run_hook("SessionStart", source="compact")
+            clock.return_value = "2026-12-07T03:02:00"
+            self.tool("Write", file_path=os.path.join(self.alpha, "notes.md"))
+            clock.return_value = "2026-12-07T03:10:00"
+            self.run_hook("SessionStart", source="resume")  # the session restarts, then compacts before a tool call
+            clock.return_value = "2026-12-07T03:11:00"
+            self.assertIn("project alpha の状態", self.run_hook("SessionStart", source="compact"))
+            self.assertEqual(set(self.state()["work"]), {alpha})
 
     def test_plan_blocks_come_once_per_context_and_again_when_the_stage_changes(self):
         plan = os.path.join(self.alpha, "PLAN.md")
